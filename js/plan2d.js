@@ -9,9 +9,10 @@ import {
 import { carPoses, nearestTrackPoint } from './sim.js';
 import {
   ghostPlacement, placeGhost, moveSelection, snapSelection, connectedComponent,
-  toggleSwitch, addScenery, addTrain,
+  toggleSwitch, addScenery, addTrain, addSignal, cycleSignal, SIGNAL_OFFSET,
+  flexShape, joinEnds, pieceChain,
 } from './editor.js';
-import { toLocal } from './geom.js';
+import { toLocal, samplePath } from './geom.js';
 import { t } from './i18n.js';
 
 const SAMPLE_STEP = 8;
@@ -35,6 +36,9 @@ export class PlanView {
     app.on('selection', () => this.invalidate());
     app.on('tool', () => this.invalidate());
     app.on('switch', () => this.invalidate());
+    app.on('layout-live', () => this.invalidate());
+    app.on('signal-state', () => this.invalidate());
+    app.on('goto', (p) => this.goto(p.x, p.y));
 
     this.bindEvents();
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
@@ -64,6 +68,12 @@ export class PlanView {
     const s = Math.min((this.w - 40) / b.w, (this.h - 40) / b.d);
     this.view = { cx: b.w / 2, cy: b.d / 2, scale: Math.max(0.02, s) };
     this.userView = false;
+    this.invalidate();
+  }
+
+  goto(x, y) {
+    this.userView = true;
+    this.view = { cx: x, cy: y, scale: Math.max(this.view.scale, 0.55) };
     this.invalidate();
   }
 
@@ -134,10 +144,13 @@ export class PlanView {
     for (const s of flat) this.drawScenery(s);
     this.drawTracks();
     for (const s of tall) this.drawScenery(s);
+    for (const sig of L.signals) this.drawSignal(sig);
     this.drawTrains();
-    this.drawEndpoints();
-    this.drawOverlay();
     this.dirty = false;
+    if (this.exporting) return;
+    this.drawEndpoints();
+    this.drawRampEnds();
+    this.drawOverlay();
   }
 
   drawGrid() {
@@ -434,7 +447,7 @@ export class PlanView {
         if (st?.kind === 'loco') {
           // mark the loco front
           ctx.fillStyle = '#ffd34d';
-          const fx = car.flip ? -L / 2 : L / 2;
+          const fx = car.flip ? -L / 2 : L / 2; // cab end of the locomotive
           ctx.beginPath();
           ctx.moveTo(fx, 0);
           ctx.lineTo(fx - Math.sign(fx) * Math.min(18 * sc, L / 3), -W / 2.5);
@@ -459,6 +472,170 @@ export class PlanView {
         ctx.fillText(label, s.x, s.y - 22);
       }
     }
+  }
+
+  // World position of a signal mast, to the right of the track.
+  signalPose(sig) {
+    const p = findPiece(this.app.layout, sig.pid);
+    const g = p && pieceGeometry(p);
+    if (!g) return null;
+    const q = routePose(p, g, g.routes[sig.ri], sig.s);
+    const a = q.a + (sig.dir < 0 ? Math.PI : 0);
+    return { tx: q.x, ty: q.y, a, x: q.x + Math.sin(a) * SIGNAL_OFFSET, y: q.y - Math.cos(a) * SIGNAL_OFFSET };
+  }
+
+  drawSignal(sig, ghost = false) {
+    const { ctx, app } = this;
+    const q = this.signalPose(sig);
+    if (!q) return;
+    const m = this.toScreen(q.x, q.y), o = this.toScreen(q.tx, q.ty);
+    const r = Math.max(4, Math.min(11, 9 * this.view.scale));
+    ctx.save();
+    ctx.globalAlpha = ghost ? 0.6 : 1;
+    ctx.strokeStyle = '#f4f4f4';
+    ctx.lineWidth = Math.max(1, 1.5 * this.view.scale);
+    ctx.beginPath(); ctx.moveTo(o.x, o.y); ctx.lineTo(m.x, m.y); ctx.stroke();
+    ctx.translate(m.x, m.y);
+    ctx.rotate(-q.a);
+    if (app.selection.has(`g:${sig.id}`)) {
+      ctx.fillStyle = 'rgba(80,170,255,0.6)';
+      ctx.beginPath(); ctx.arc(0, 0, r * 2, 0, 7); ctx.fill();
+    }
+    // the pointed side shows the direction of travel
+    ctx.fillStyle = '#14181d';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(r * 2, 0); ctx.lineTo(r * 0.9, r); ctx.lineTo(-r, r); ctx.lineTo(-r, -r); ctx.lineTo(r * 0.9, -r);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    if (sig.kind === 'block') {
+      ctx.fillStyle = sig.aspect === 'red' ? '#ff4433' : '#3ddc6a';
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.62, 0, 7); ctx.fill();
+      if (sig.mode === 'red' || sig.mode === 'green') { // held by hand
+        ctx.strokeStyle = '#ffd34d';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(0, 0, r * 0.95, 0, 7); ctx.stroke();
+      }
+    } else {
+      ctx.rotate(q.a);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `bold ${Math.round(r * 1.5)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('H', 0, 0.5);
+    }
+    ctx.restore();
+  }
+
+  // Letters A and B at the ends of the line a ramp would be applied to.
+  drawRampEnds() {
+    const { app } = this;
+    const pieces = app.selectedPieces();
+    if (pieces.length < 2) return;
+    const chain = pieceChain(app.layout, pieces);
+    if (!chain) return;
+    const last = chain[chain.length - 1];
+    this.badge(worldEndpoints(chain[0].piece)[chain[0].inEp], 'A');
+    this.badge(worldEndpoints(last.piece)[last.outEp], 'B');
+  }
+
+  badge(p, text) {
+    const { ctx } = this;
+    const s = this.toScreen(p.x, p.y);
+    ctx.fillStyle = '#1f6fa0';
+    ctx.beginPath(); ctx.arc(s.x, s.y - 18, 10, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, s.x, s.y - 17.5);
+  }
+
+  // Signal that a click at (x, y) would place: it stands on the side of the
+  // track the pointer is on, which gives its direction.
+  signalAt(x, y) {
+    const hit = nearestTrackPoint(this.app.layout, x, y, 60);
+    if (!hit) return null;
+    const p = findPiece(this.app.layout, hit.pid);
+    const g = pieceGeometry(p);
+    const q = routePose(p, g, g.routes[hit.ri], hit.s);
+    const left = -(x - q.x) * Math.sin(q.a) + (y - q.y) * Math.cos(q.a);
+    return { id: -1, kind: this.app.signalKind, mode: 'auto', aspect: 'green', pid: hit.pid, ri: hit.ri, s: hit.s, dir: left > 0 ? -1 : 1 };
+  }
+
+  drawJoin() {
+    const { ctx, app } = this;
+    const from = app.joinFrom && this.endOf(app.joinFrom);
+    if (!from) return;
+    const s = this.toScreen(from.x, from.y);
+    ctx.strokeStyle = '#3fb8ff';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 10, 0, 7); ctx.stroke();
+    const to = this.pickOpenEnd(this.mouse.x, this.mouse.y);
+    const same = to && to.pid === from.pid && to.i === from.i;
+    if (!to || same) {
+      const m = this.toScreen(this.mouse.x, this.mouse.y);
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(m.x, m.y); ctx.stroke();
+      ctx.setLineDash([]);
+      return;
+    }
+    const shape = flexShape(from, to);
+    if (shape.segs) {
+      this.pathOf(samplePath({ x: from.x, y: from.y, a: from.a }, shape.segs, 10));
+      ctx.strokeStyle = shape.error ? 'rgba(229,72,77,0.7)' : 'rgba(61,220,106,0.7)';
+      ctx.lineWidth = Math.max(4, BED_WIDTH * this.view.scale);
+      ctx.stroke();
+    }
+    const e = this.toScreen(to.x, to.y);
+    const label = shape.error ? t(shape.error, { r: Math.round(shape.radius) })
+      : `${Math.round(shape.length)} mm · ${shape.radius < 1e5 ? `R ${Math.round(shape.radius)} mm` : t('straight')}`;
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const w = ctx.measureText(label).width + 12;
+    ctx.fillStyle = 'rgba(20,24,30,0.9)';
+    ctx.fillRect(e.x - w / 2, e.y - 36, w, 20);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, e.x, e.y - 26);
+  }
+
+  endOf({ pid, ep }) {
+    const p = findPiece(this.app.layout, pid);
+    return p && { pid, ...worldEndpoints(p)[ep] };
+  }
+
+  // PNG of the whole plan with a title and a scale bar.
+  exportImage() {
+    const keep = { ctx: this.ctx, w: this.w, h: this.h, dpr: this.dpr, view: this.view, sel: this.app.selection };
+    const L = this.app.layout;
+    const scale = Math.min(1.4, 3800 / Math.max(L.board.w, L.board.d));
+    const cv = document.createElement('canvas');
+    const pad = 40, foot = 60;
+    cv.width = Math.round(L.board.w * scale + 2 * pad);
+    cv.height = Math.round(L.board.d * scale + 2 * pad + foot);
+    Object.assign(this, { ctx: cv.getContext('2d'), w: cv.width, h: cv.height, dpr: 1, exporting: true });
+    this.view = { cx: L.board.w / 2, cy: L.board.d / 2 - foot / 2 / scale, scale };
+    this.app.selection = new Set();
+    this.draw();
+    const { ctx } = this;
+    const y = cv.height - 38;
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 26px system-ui, sans-serif';
+    ctx.fillText(`${L.name || t('layout')} — ${L.board.w} × ${L.board.d} mm`, pad, y);
+    const bar = 500 * scale;
+    ctx.beginPath(); ctx.moveTo(cv.width - pad - bar, y + 12); ctx.lineTo(cv.width - pad, y + 12); ctx.stroke();
+    ctx.textAlign = 'right';
+    ctx.font = '20px system-ui, sans-serif';
+    ctx.fillText('50 cm', cv.width - pad, y - 8);
+    this.app.selection = keep.sel;
+    Object.assign(this, { ctx: keep.ctx, w: keep.w, h: keep.h, dpr: keep.dpr, view: keep.view, exporting: false });
+    this.invalidate();
+    return new Promise((done) => { cv.toBlob(done, 'image/png'); });
   }
 
   drawGhostPiece(ref, pl, color) {
@@ -490,6 +667,11 @@ export class PlanView {
     if (app.tool === 'track' && app.trackRef && !app.anchor) {
       const pl = ghostPlacement(app, app.trackRef, m.x, m.y, 40 / sc);
       this.drawGhostPiece(app.trackRef, pl, pl.snapped ? 'rgba(63,184,255,0.55)' : 'rgba(255,255,255,0.4)');
+    }
+    if (app.tool === 'join') this.drawJoin();
+    if (app.tool === 'signal') {
+      const sig = this.signalAt(m.x, m.y);
+      if (sig) this.drawSignal(sig, true);
     }
     if (app.tool === 'terrain') {
       const s = this.toScreen(m.x, m.y);
@@ -576,6 +758,14 @@ export class PlanView {
       }
     }
     return null;
+  }
+
+  pickSignal(x, y) {
+    const tol = Math.max(9, 12 / this.view.scale);
+    return this.app.layout.signals.find((sig) => {
+      const q = this.signalPose(sig);
+      return q && Math.hypot(q.x - x, q.y - y) < tol;
+    }) || null;
   }
 
   pickOpenEnd(x, y) {
@@ -667,11 +857,28 @@ export class PlanView {
       }
       return;
     }
+    if (tool === 'signal') {
+      const sig = this.signalAt(pos.x, pos.y);
+      if (sig) addSignal(app, sig.kind, sig);
+      return;
+    }
+    if (tool === 'join') {
+      const end = this.pickOpenEnd(pos.x, pos.y);
+      if (!end) return;
+      const from = app.joinFrom;
+      if (!from || (from.pid === end.pid && from.ep === end.i)) {
+        app.joinFrom = from ? null : { pid: end.pid, ep: end.i };
+        this.invalidate();
+      } else if (joinEnds(app, from, { pid: end.pid, ep: end.i })) app.setTool('select');
+      return;
+    }
     if (tool === 'operate') {
+      const sig = this.pickSignal(pos.x, pos.y);
+      if (sig) { cycleSignal(app, sig); return; }
       const p = this.pickPiece(pos.x, pos.y);
-      if (p && toggleSwitch(app, p.id)) return;
       const tr = this.pickTrain(pos.x, pos.y);
-      if (tr) { app.activeTrain = tr.id; app.emit('trains'); this.invalidate(); }
+      if (tr) { app.activeTrain = tr.id; app.emit('active-train'); this.invalidate(); return; }
+      if (p) toggleSwitch(app, p.id);
       return;
     }
     // select tool
@@ -683,16 +890,17 @@ export class PlanView {
       app.emit('tool');
       return;
     }
-    const train = this.pickTrain(pos.x, pos.y);
-    const scen = !train && this.pickScenery(pos.x, pos.y);
-    const piece = !train && !scen && this.pickPiece(pos.x, pos.y);
-    const key = train ? `t:${train.id}` : scen ? `s:${scen.id}` : piece ? `p:${piece.id}` : null;
-    if (train) { app.activeTrain = train.id; app.emit('trains'); }
+    const signal = this.pickSignal(pos.x, pos.y);
+    const train = !signal && this.pickTrain(pos.x, pos.y);
+    const scen = !signal && !train && this.pickScenery(pos.x, pos.y);
+    const piece = !signal && !train && !scen && this.pickPiece(pos.x, pos.y);
+    const key = signal ? `g:${signal.id}` : train ? `t:${train.id}` : scen ? `s:${scen.id}` : piece ? `p:${piece.id}` : null;
+    if (train) { app.activeTrain = train.id; app.emit('active-train'); }
     if (key) {
       if (e.shiftKey || e.ctrlKey || e.metaKey) app.toggleSelect(key);
       else if (!app.selection.has(key)) app.select([key]);
       if (app.anchor && !(piece && piece.id === app.anchor.pid)) { app.anchor = null; app.emit('tool'); }
-      if (!train) this.drag = { type: 'move', x0: pos.x, y0: pos.y, lx: pos.x, ly: pos.y, moved: false };
+      if (!train && !signal) this.drag = { type: 'move', x0: pos.x, y0: pos.y, lx: pos.x, ly: pos.y, moved: false };
     } else {
       if (!(e.shiftKey || e.ctrlKey || e.metaKey)) app.clearSelection();
       if (app.anchor) { app.anchor = null; app.emit('tool'); }

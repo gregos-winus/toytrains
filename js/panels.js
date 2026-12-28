@@ -7,10 +7,13 @@ import {
   PAINTS, billOfMaterials, totalTrackLength, openEndpoints, resizeBoard, buildEmbankments,
   setEndpointHeight, worldEndpoints, routePose,
 } from './model.js';
-import { chainAdd, deleteSelection, rotateSelection, stateName } from './editor.js';
-import { reverseTrain, mmsToKmh, trainLength, trainVmax } from './sim.js';
+import {
+  chainAdd, deleteSelection, rotateSelection, stateName, toggleSwitch, pieceChain, applyRamp, raisePieces, copySelection, paste,
+} from './editor.js';
+import { checkLayout } from './check.js';
+import { Cab } from './cab.js';
 import { t, tr } from './i18n.js';
-import { DEG, normAngle } from './geom.js';
+import { DEG, normAngle, minRadius } from './geom.js';
 
 export function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -20,7 +23,7 @@ export function h(tag, attrs = {}, ...children) {
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'style') el.style.cssText = v;
     else if (k in el && k !== 'list') el[k] = v;
-    else el.setAttribute(k, v);
+    else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of children.flat()) {
     if (c == null || c === false) continue;
@@ -88,9 +91,10 @@ export class Panels {
     this.tab = 'tracks';
     app.on('tool', () => this.renderLeft());
     app.on('selection', () => this.renderProps());
-    app.on('layout', () => { this.renderProps(); this.renderLayoutInfo(); });
+    app.on('layout', () => { this.renderProps(); this.renderLayoutInfo(); this.scheduleChecks(); });
+    app.on('signal-state', () => this.renderProps());
     app.on('switch', () => this.renderProps());
-    app.on('trains', () => { this.renderCab(); if (this.tab === 'trains') this.renderLeft(); });
+    app.on('trains', () => { if (this.tab === 'trains') this.renderLeft(); });
     app.on('lang', () => this.renderAll());
     document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {
       this.tab = b.dataset.tab;
@@ -108,9 +112,11 @@ export class Panels {
     this.cabEl = h('section', { class: 'card', id: 'cab' });
     this.propsEl = h('section', { class: 'card', id: 'props' });
     this.layoutEl = h('section', { class: 'card', id: 'layout-info' });
-    this.right.append(this.cabEl, this.propsEl, this.layoutEl);
-    this.renderCab();
+    this.checksEl = h('section', { class: 'card', id: 'checks' });
+    this.right.append(this.cabEl, this.propsEl, this.checksEl, this.layoutEl);
+    if (this.cab) { this.cab.el = this.cabEl; this.cab.render(); } else this.cab = new Cab(this.app, this.cabEl);
     this.renderProps();
+    this.renderChecks();
     this.renderLayoutInfo();
   }
 
@@ -142,25 +148,33 @@ export class Panels {
   renderTracksTab(el) {
     const app = this.app;
     el.append(this.toolRow());
-    const hintKey = app.anchor ? 'hintChain' : app.tool === 'track' ? 'hintTrack' : app.tool === 'operate' ? 'hintOperate' : 'hintSelect';
+    const hintKey = app.tool === 'join' ? 'hintJoin' : app.tool === 'signal' ? 'hintSignal'
+      : app.anchor ? 'hintChain' : app.tool === 'track' ? 'hintTrack' : app.tool === 'operate' ? 'hintOperate' : 'hintSelect';
     el.append(this.hint(hintKey));
     el.append(h('h3', { class: 'brand' }, t('catalogueTracks')));
     for (const grp of TRACK_GROUPS) {
       el.append(h('h4', {}, tr(grp.name)));
       const grid = h('div', { class: 'catalog' });
       for (const tt of TRACK_TYPES.filter((x) => grp.kinds.includes(x.kind))) {
-        const active = app.tool === 'track' && app.trackRef === tt.ref;
+        const active = (app.tool === 'track' && app.trackRef === tt.ref) || (tt.flex && app.tool === 'join');
         grid.append(h('button', {
           class: `item ${active ? 'active' : ''}`,
           title: `${tt.ref} — ${tr(tt.name)}`,
           onclick: () => {
-            if (app.anchor) chainAdd(app, tt.ref);
-            else app.setTool('track', { trackRef: tt.ref });
+            // the flexible track always joins two open ends
+            if (tt.flex) { app.setTool('join', { joinFrom: app.anchor, anchor: null }); return; }
+            if (app.anchor && chainAdd(app, tt.ref)) return;
+            app.setTool('track', { trackRef: tt.ref });
           },
         }, trackIcon(tt.ref), h('span', { class: 'ref' }, tt.ref), h('span', { class: 'nm' }, tr(tt.name))));
       }
       el.append(grid);
     }
+    el.append(h('h4', {}, t('signalling')));
+    el.append(h('div', { class: 'catalog' }, ['block', 'stop'].map((kind) => h('button', {
+      class: `item sig ${app.tool === 'signal' && app.signalKind === kind ? 'active' : ''}`,
+      onclick: () => app.setTool('signal', { signalKind: kind }),
+    }, h('span', { class: `sigicon ${kind}` }, kind === 'stop' ? 'H' : ''), h('span', { class: 'nm' }, t(`sig_${kind}`))))));
   }
 
   renderTerrainTab(el) {
@@ -237,10 +251,10 @@ export class Panels {
     const hasLoco = app.consist.some((r) => stock(r)?.kind === 'loco');
     const len = app.consist.reduce((s, r) => s + (stock(r)?.length || 0), 0);
     if (app.consist.length) el.append(h('p', { class: 'hint' }, `${t('length')}: ${fmtLen(len)}`));
-    if (app.consist.length && !hasLoco) el.append(h('p', { class: 'warn' }, t('needLoco')));
+    if (app.consist.length && !hasLoco) el.append(h('p', { class: 'hint' }, t('rakeHint')));
     el.append(h('div', { class: 'stack row' },
       h('button', {
-        class: `primary ${app.tool === 'train' ? 'active' : ''}`, disabled: !hasLoco,
+        class: `primary ${app.tool === 'train' ? 'active' : ''}`, disabled: !app.consist.length,
         onclick: () => app.setTool('train'),
       }, '▶ ', t('placeTrain')),
       h('button', { onclick: () => { app.consist = []; this.renderLeft(); } }, t('clearConsist')),
@@ -270,84 +284,32 @@ export class Panels {
   }
 
   // ------------------------------------------------------------------ right
-  renderCab() {
-    const app = this.app;
-    const el = this.cabEl;
-    if (!el) return;
-    el.innerHTML = '';
-    el.append(h('h3', {}, t('cab'),
-      h('span', { class: 'spacer' }),
-      h('button', {
-        class: 'small', onclick: () => { app.running = !app.running; this.renderCab(); },
-      }, app.running ? `⏸ ${t('pause')}` : `▶ ${t('play')}`),
-      h('button', {
-        class: 'small danger', onclick: () => {
-          for (const tr0 of app.layout.trains) { tr0.throttle = 0; tr0.speed = 0; }
-          this.renderCab();
-        },
-      }, `■ ${t('allStop')}`)));
-    const L = app.layout;
-    if (!L.trains.length) {
-      el.append(h('p', { class: 'hint' }, t('noTrains')));
-      return;
-    }
-    this.speedEls = new Map();
-    for (const train of L.trains) {
-      const active = train.id === app.activeTrain;
-      const speedEl = h('span', { class: 'speed' }, '0');
-      this.speedEls.set(train.id, speedEl);
-      const vmax = trainVmax(train);
-      const card = h('div', { class: `train ${active ? 'active' : ''}`, onclick: () => { app.activeTrain = train.id; this.renderCab(); app.emit('active-train'); } },
-        h('div', { class: 'row' },
-          h('input', {
-            class: 'name', value: train.name,
-            onchange: (e) => { train.name = e.target.value; app.scheduleSave(); },
-          }),
-          speedEl, h('span', { class: 'unit' }, t('kmh'))),
-        h('input', {
-          type: 'range', min: 0, max: 100, step: 1, value: Math.round((train.throttle || 0) * 100), class: 'throttle',
-          title: `${t('throttle')} (max ${vmax} km/h)`,
-          oninput: (e) => { train.throttle = +e.target.value / 100; },
-        }),
-        h('div', { class: 'row buttons' },
-          h('button', {
-            class: 'small', title: t('reverse'),
-            onclick: (e) => {
-              e.stopPropagation();
-              if (train.speed > 1) { train.throttle = 0; return; }
-              reverseTrain(L, train); app.scheduleSave(); this.renderCab();
-            },
-          }, `⇄ ${t('reverse')}`),
-          h('button', {
-            class: 'small', onclick: (e) => { e.stopPropagation(); train.throttle = 0; this.renderCab(); },
-          }, `■ ${t('stop')}`),
-          h('label', { class: 'check', title: t('shuttle') },
-            h('input', { type: 'checkbox', checked: !!train.shuttle, onchange: (e) => { train.shuttle = e.target.checked; app.scheduleSave(); } }),
-            '↔'),
-          h('span', { class: 'spacer' }),
-          h('button', {
-            class: 'small danger', title: t('remove'),
-            onclick: (e) => {
-              e.stopPropagation();
-              L.trains = L.trains.filter((x) => x !== train);
-              app.emit('trains'); app.scheduleSave();
-            },
-          }, '✕')),
-        h('div', { class: 'dim' }, `${train.consist.join(' + ')} · ${fmtLen(trainLength(train))}`));
-      el.append(card);
-    }
+  tick(now) {
+    this.cab.tick(now);
   }
 
-  // called every frame: update speed readouts only
-  tick() {
-    if (!this.speedEls) return;
-    for (const train of this.app.layout.trains) {
-      const el = this.speedEls.get(train.id);
-      if (el) {
-        const v = Math.round(mmsToKmh(train.speed || 0));
-        if (el.textContent !== String(v)) el.textContent = v;
-      }
-    }
+  // Plan checks run shortly after the last change.
+  scheduleChecks() {
+    clearTimeout(this.checkTimer);
+    this.checkTimer = setTimeout(() => this.renderChecks(), 400);
+  }
+
+  renderChecks() {
+    const { app, checksEl: el } = this;
+    if (!el) return;
+    const issues = app.layout.pieces.length ? checkLayout(app.layout) : [];
+    const real = issues.filter((i) => i.level !== 'info');
+    el.innerHTML = '';
+    el.append(h('h3', {}, t('checks'), h('span', { class: 'spacer' }),
+      h('span', { class: `badge ${real.some((i) => i.level === 'error') ? 'error' : real.length ? 'warn' : 'ok'}` }, real.length || '✓')));
+    if (!issues.length) { el.append(h('p', { class: 'hint' }, t(app.layout.pieces.length ? 'checksOk' : 'checksEmpty'))); return; }
+    el.append(h('div', { class: 'issues' }, issues.slice(0, 40).map((i) => h('button', {
+      class: `issue ${i.level}`,
+      onclick: () => {
+        app.select([...i.pids.map((id) => `p:${id}`), ...(i.sid ? [`s:${i.sid}`] : [])]);
+        app.emit('goto', { x: i.x, y: i.y });
+      },
+    }, t(`chk_${i.code}`, { v: Math.abs(i.value) < 10 ? (+i.value).toFixed(1) : Math.round(i.value), what: i.kind ? tr(sceneryType(i.kind).name) : '' })))));
   }
 
   renderProps() {
@@ -355,9 +317,12 @@ export class Panels {
     const el = this.propsEl;
     if (!el) return;
     el.innerHTML = '';
+    el.classList.toggle('filled', [...app.selection].some((k) => k[0] !== 't'));
     el.append(h('h3', {}, t('properties')));
     const pieces = app.selectedPieces();
     const scen = app.selectedScenery();
+    const signals = app.selectedSignals();
+    if (signals.length === 1 && !pieces.length && !scen.length) { this.signalProps(el, signals[0]); return; }
     const n = pieces.length + scen.length;
     if (!n) {
       el.append(h('p', { class: 'hint' }, t('nothingSelected')));
@@ -371,10 +336,12 @@ export class Panels {
       ));
       if (pieces.length) {
         el.append(h('div', { class: 'stack row' },
-          h('button', { onclick: () => { for (const p of pieces) p.h = p.h.map((z) => z + 5); app.commit(); } }, t('raiseSel')),
-          h('button', { onclick: () => { for (const p of pieces) p.h = p.h.map((z) => z - 5); app.commit(); } }, t('lowerSel')),
+          h('button', { onclick: () => raisePieces(app, pieces, 5) }, t('raiseSel')),
+          h('button', { onclick: () => raisePieces(app, pieces, -5) }, t('lowerSel')),
         ));
+        this.rampProps(el, pieces);
       }
+      el.append(this.copyButtons());
       el.append(h('button', { class: 'danger', onclick: () => deleteSelection(app) }, `🗑 ${t('delete')}`));
       return;
     }
@@ -393,7 +360,7 @@ export class Panels {
         el.append(h('label', { class: 'field' }, h('span', {}, t('state')),
           h('div', { class: 'seg' }, g.states.map((_, i) => h('button', {
             class: (p.state || 0) === i ? 'active' : '',
-            onclick: () => { p.state = i; app.emit('switch', p); app.scheduleSave(); },
+            onclick: () => { for (let k = 0; k < g.states.length && (p.state || 0) !== i; k++) if (!toggleSwitch(app, p.id)) break; },
           }, stateName(g, i))))));
       }
       el.append(h('label', { class: 'field' }, h('span', {}, t('rotation')),
@@ -409,7 +376,7 @@ export class Panels {
       // gradient info
       const r0 = g.routes[0];
       const grade = ((p.h[r0.to] - p.h[r0.from]) / r0.len) * 100;
-      el.append(h('p', { class: 'dim' }, `${t('gradient')}: ${grade.toFixed(1)} % · ${t('length')}: ${r0.len.toFixed(1)} mm`));
+      el.append(h('p', { class: 'dim' }, `${t('gradient')}: ${grade.toFixed(1)} % · ${t('length')}: ${r0.len.toFixed(1)} mm${p.segs && minRadius(p.segs) < Infinity ? ` · R ${Math.round(minRadius(p.segs))} mm` : ''}`));
       if (g.endpoints.length === 2) {
         const gradeIn = h('input', { type: 'number', value: '2', step: '0.5', class: 'num' });
         el.append(h('div', { class: 'field' }, h('span', { title: t('rampHint') }, `${t('makeRamp')} %`), gradeIn,
@@ -425,6 +392,7 @@ export class Panels {
         h('button', { onclick: () => rotateSelection(app, 9 * DEG) }, t('rotateL')),
         h('button', { onclick: () => rotateSelection(app, -9 * DEG) }, t('rotateR')),
         h('button', { class: 'danger', onclick: () => deleteSelection(app) }, `🗑 ${t('delete')}`)));
+      el.append(this.copyButtons());
       return;
     }
     const s = scen[0];
@@ -444,6 +412,50 @@ export class Panels {
     el.append(h('div', { class: 'stack row' },
       h('button', { onclick: () => rotateSelection(app, 15 * DEG) }, t('rotateL')),
       h('button', { onclick: () => rotateSelection(app, -15 * DEG) }, t('rotateR')),
+      h('button', { class: 'danger', onclick: () => deleteSelection(app) }, `🗑 ${t('delete')}`)));
+  }
+
+  copyButtons() {
+    const { app } = this;
+    return h('div', { class: 'stack row' },
+      h('button', { onclick: () => { if (copySelection(app)) app.emit('toast', t('copied')); } }, `⧉ ${t('copy')}`),
+      h('button', { onclick: () => { if (copySelection(app)) paste(app, app.clipboard.x + 80, app.clipboard.y - 80); } }, `⧉ ${t('duplicate')}`));
+  }
+
+  // Constant gradient over the selected pieces when they form a line.
+  rampProps(el, pieces) {
+    const { app } = this;
+    const chain = pieceChain(app.layout, pieces);
+    if (!chain) return;
+    const first = chain[0], last = chain[chain.length - 1];
+    const total = chain.reduce((s, c) => s + c.len, 0);
+    const z0 = numInput(first.piece.h[first.inEp], () => {}), z1 = numInput(last.piece.h[last.outEp], () => {});
+    const info = h('span', { class: 'dim' });
+    const show = () => { info.textContent = `${((100 * (z1.value - z0.value)) / total).toFixed(1)} % / ${fmtLen(total)}`; };
+    z0.oninput = show;
+    z1.oninput = show;
+    show();
+    el.append(h('h4', {}, t('ramp')),
+      h('div', { class: 'field' }, h('span', { title: t('rampAB') }, 'A → B (mm)'), h('span', {}, z0, ' → ', z1)),
+      h('div', { class: 'field' }, info, h('button', { class: 'small', onclick: () => applyRamp(app, chain, +z0.value || 0, +z1.value || 0) }, t('apply'))));
+  }
+
+  signalProps(el, sig) {
+    const { app } = this;
+    const save = () => { app.commit(); app.emit('signals'); };
+    el.append(h('div', { class: 'prop-title' }, h('b', {}, t(`sig_${sig.kind}`)), h('span', {}, t(`sig_${sig.kind}_help`))));
+    if (sig.kind === 'block') {
+      el.append(h('div', { class: 'field' }, h('span', {}, t('mode')), h('div', { class: 'seg' }, ['auto', 'red', 'green'].map((m) => h('button', {
+        class: (sig.mode || 'auto') === m ? 'active' : '', onclick: () => { sig.mode = m; save(); },
+      }, t(`mode_${m}`))))));
+    } else {
+      el.append(h('label', { class: 'field' }, h('span', {}, t('dwell')), numInput(sig.dwell ?? 8, (v) => { sig.dwell = Math.min(600, Math.max(1, v)); save(); })));
+      el.append(h('div', { class: 'field' }, h('span', {}, t('who')), h('div', { class: 'seg' }, ['coach', 'all'].map((w) => h('button', {
+        class: (sig.who || 'coach') === w ? 'active' : '', onclick: () => { sig.who = w; save(); },
+      }, t(`who_${w}`))))));
+    }
+    el.append(h('div', { class: 'stack row' },
+      h('button', { onclick: () => { sig.dir = -sig.dir; save(); } }, `⇄ ${t('turnSignal')}`),
       h('button', { class: 'danger', onclick: () => deleteSelection(app) }, `🗑 ${t('delete')}`)));
   }
 

@@ -62,9 +62,11 @@ function cached(key, make) {
   return cache.get(key);
 }
 
+// sRGB components (0..255) of a CSS colour. THREE.Color stores linear
+// values, which must not be painted as they are on a canvas.
 function hex(c) {
-  const col = new THREE.Color(c);
-  return [col.r * 255, col.g * 255, col.b * 255];
+  const rgb = new THREE.Color(c).getRGB({}, THREE.SRGBColorSpace);
+  return [rgb.r * 255, rgb.g * 255, rgb.b * 255];
 }
 
 // Fill a canvas pixel by pixel from a noise field and a colour function.
@@ -342,7 +344,9 @@ export function leaves(base = '#3f7d34', seed = 43) {
       ctx.fillStyle = `rgb(${Math.min(255, r * k)},${Math.min(255, g * k)},${Math.min(255, b * k)})`;
       ctx.beginPath(); ctx.ellipse(R() * size, R() * size, 1.5 + R() * 2.5, 1 + R() * 1.5, R() * 3, 0, 7); ctx.fill();
     }
-    return toTexture(c);
+    const t = toTexture(c);
+    t.repeat.set(4, 3);
+    return t;
   });
 }
 
@@ -540,6 +544,113 @@ export function facade(style = 'plaster', wall = '#e8dfcf', opts = {}) {
   });
 }
 
+// Windows lit at night: 4 x 4 bays of the facade above, some of them dark.
+export function facadeLights(tall = false, seed = 5) {
+  return cached(`lights${tall}${seed}`, () => {
+    const W = 64, H = 80, n = 4;
+    const c = canvas(W * n, H * n);
+    const ctx = c.getContext('2d');
+    const R = rng(seed);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, c.width, c.height);
+    const ww = tall ? W * 0.34 : W * 0.4, wh = tall ? H * 0.62 : H * 0.42;
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      if (R() < 0.42) continue;
+      const x = i * W + (W - ww) / 2, y = j * H + (tall ? H * 0.12 : H * 0.22);
+      ctx.fillStyle = ['#ffd38a', '#ffc46b', '#ffe3b0'][Math.floor(R() * 3)];
+      ctx.fillRect(x, y, ww / 2 - 1, wh);
+      ctx.fillRect(x + ww / 2 + 1, y, ww / 2 - 1, wh);
+    }
+    const t = toTexture(c);
+    t.repeat.set(1 / n, 1 / n);
+    return t;
+  });
+}
+
+// Painted backdrop: sky with a few rows of distant hills.
+export function backdrop() {
+  return cached('backdrop', () => {
+    const W = 2048, H = 512;
+    const c = canvas(W, H);
+    const ctx = c.getContext('2d');
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#6f9fd0');
+    g.addColorStop(0.55, '#b9d5ea');
+    g.addColorStop(0.78, '#e6edf0');
+    g.addColorStop(1, '#dfe3da');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    const R = rng(77);
+    for (let i = 0; i < 26; i++) { // clouds
+      const x = R() * W, y = H * (0.1 + R() * 0.4), s = 30 + R() * 60;
+      for (let k = 0; k < 9; k++) {
+        const cx = x + (R() - 0.5) * s * 3, cy = y + (R() - 0.5) * s * 0.5, r = s * (0.3 + R() * 0.5);
+        for (const o of [-W, 0, W]) {
+          const cg = ctx.createRadialGradient(cx + o, cy, 0, cx + o, cy, r);
+          cg.addColorStop(0, 'rgba(255,255,255,0.35)');
+          cg.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = cg;
+          ctx.fillRect(cx + o - r, cy - r, 2 * r, 2 * r);
+        }
+      }
+    }
+    // hills, farthest first; whole numbers of waves so that the ends meet
+    [['#a9bfca', 0.80, 26, [3, 7, 13]], ['#8fae9f', 0.85, 20, [4, 9, 17]], ['#7a9c74', 0.91, 15, [5, 11, 23]]].forEach(([col, base, amp, w], k) => {
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(0, H);
+      for (let x = 0; x <= W; x += 4) {
+        const a = (x / W) * Math.PI * 2;
+        const y = Math.sin(a * w[0] + k) + 0.5 * Math.sin(a * w[1] + 2 * k) + 0.25 * Math.sin(a * w[2]);
+        ctx.lineTo(x, H * base - y * amp);
+      }
+      ctx.lineTo(W, H);
+      ctx.fill();
+    });
+    return toTexture(c);
+  });
+}
+
+// Lens of a colour-light signal head: dark board with a white rim.
+export function stopBoard() {
+  return cached('stopboard', () => {
+    const c = canvas(64, 80);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, 64, 80);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(4, 4, 56, 72);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 58px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('H', 32, 43);
+    return toTexture(c, { repeat: false });
+  });
+}
+
+// Face of a point lantern: turn 0 = straight on (bar), +1 / -1 = arrow.
+export function lanternFace(turn) {
+  return cached(`lantern${turn}`, () => {
+    const c = canvas(64, 72);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#0c0c0c';
+    ctx.fillRect(0, 0, 64, 72);
+    ctx.fillStyle = '#ffffff';
+    if (!turn) ctx.fillRect(22, 8, 20, 56);
+    else {
+      ctx.translate(32, 36);
+      ctx.scale(-turn, 1);
+      ctx.beginPath();
+      ctx.moveTo(28, 0); ctx.lineTo(0, -28); ctx.lineTo(0, -11); ctx.lineTo(-28, -11);
+      ctx.lineTo(-28, 11); ctx.lineTo(0, 11); ctx.lineTo(0, 28);
+      ctx.fill();
+    }
+    return toTexture(c, { repeat: false });
+  });
+}
+
 // Door decal.
 export function doorTex(color = '#6b3f26', glass = false) {
   return cached(`door${color}${glass}`, () => {
@@ -701,25 +812,29 @@ export function liverySide(st, bodyLen, bodyH) {
         text(`${st.rw} ${st.ref}`, W * 0.9, H * 0.9, H * 0.07, '#e9e3d0', 'right');
         break;
       }
-      case 'electric': {
+      // TEE colours: red below, beige above, with the split at mid-height
+      case 'electric':
+      case 'diesel': {
         ctx.fillStyle = col2;
-        ctx.fillRect(0, H * 0.58, W, H * 0.16);
-        glass(W * 0.015, H * 0.1, W * 0.07, H * 0.32);
-        glass(W * 0.915, H * 0.1, W * 0.07, H * 0.32);
-        for (let i = 0; i < 6; i++) {
-          ctx.drawImage(grille(col).image, W * 0.16 + i * W * 0.115, H * 0.12, W * 0.1, H * 0.34);
+        ctx.fillRect(0, 0, W, H * 0.5);
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.fillRect(0, H * 0.5 - 1, W, 2);
+        const e103 = st.style === 'electric';
+        for (const x of [0.03, 0.9]) {             // driver's side window and door
+          glass(W * x, H * 0.12, W * 0.07, H * 0.28);
+          ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(W * (x < 0.5 ? x + 0.085 : x - 0.075), H * 0.08, W * 0.06, H * 0.88);
         }
-        dbLogo(W * 0.46, H * 0.62, H * 0.13);
-        text('103 118-6', W * 0.2, H * 0.9, H * 0.08);
-        break;
-      }
-      case 'diesel-hood': {
-        ctx.fillStyle = '#d9d4c7';
-        ctx.fillRect(0, H * 0.84, W, H * 0.16);
-        for (let i = 0; i < 4; i++) ctx.drawImage(grille(col).image, W * (0.05 + i * 0.075), H * 0.2, W * 0.06, H * 0.5);
-        for (let i = 0; i < 4; i++) ctx.drawImage(grille(col).image, W * (0.66 + i * 0.075), H * 0.2, W * 0.06, H * 0.5);
-        dbLogo(W * 0.46, H * 0.55, H * 0.12);
-        text('218 217-8', W * 0.5, H * 0.95, H * 0.07, '#333', 'center');
+        if (e103) {
+          for (let i = 0; i < 9; i++) ctx.drawImage(grille(col2).image, W * (0.2 + i * 0.068), H * 0.1, W * 0.06, H * 0.26);
+        } else {
+          for (const x of [0.2, 0.27, 0.69, 0.76]) glass(W * x, H * 0.14, W * 0.05, H * 0.24);
+          for (const x of [0.36, 0.52]) ctx.drawImage(grille(col2).image, W * x, H * 0.08, W * 0.13, H * 0.36);
+          for (const x of [0.2, 0.7]) ctx.drawImage(grille(col).image, W * x, H * 0.62, W * 0.1, H * 0.24);
+        }
+        dbLogo(W * 0.475, H * 0.6, H * 0.16);
+        text(e103 ? '103 118-6' : '218 217-8', W * 0.5, H * 0.92, H * 0.09, '#f2efe6', 'center');
         break;
       }
       default:

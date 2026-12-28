@@ -102,6 +102,72 @@ export function pathEnd(start, segs) {
   return poseAt(start, segs, pathLength(segs));
 }
 
+// Smooth path made of two arcs from pose p0 to pose p1 (both {x, y, a}, `a`
+// being the direction of travel). Returns the segments, or null when the
+// poses cannot be joined without turning back.
+export function biarc(p0, p1) {
+  const t0 = { x: Math.cos(p0.a), y: Math.sin(p0.a) };
+  const t1 = { x: Math.cos(p1.a), y: Math.sin(p1.a) };
+  const v = { x: p1.x - p0.x, y: p1.y - p0.y };
+  const dot = (a, b) => a.x * b.x + a.y * b.y;
+  const vv = dot(v, v);
+  if (vv < 1e-6) return null;
+  // equal tangent lengths d on both sides (Bolton's biarc)
+  const A = 2 * (1 - dot(t0, t1));
+  const B = 2 * dot(v, { x: t0.x + t1.x, y: t0.y + t1.y });
+  let d;
+  if (A < 1e-9) {
+    if (B < 1e-6) return null;
+    d = vv / B;
+  } else {
+    d = (-B + Math.sqrt(B * B + 4 * A * vv)) / (2 * A);
+  }
+  if (!(d > 0)) return null;
+  const q = {
+    x: (p0.x + d * t0.x + p1.x - d * t1.x) / 2,
+    y: (p0.y + d * t0.y + p1.y - d * t1.y) / 2,
+  };
+  const half = (from, t, to) => {
+    const c = { x: to.x - from.x, y: to.y - from.y };
+    const along = dot(c, t), across = -c.x * t.y + c.y * t.x;
+    const chord = Math.hypot(c.x, c.y);
+    const angle = 2 * Math.atan2(across, along);
+    if (Math.abs(angle) < 1e-4) return { type: 'line', len: chord };
+    return { type: 'arc', r: chord / (2 * Math.abs(Math.sin(angle / 2))), angle };
+  };
+  const first = half(p0, t0, q);
+  const second = half(p1, { x: -t1.x, y: -t1.y }, q);
+  if (second.type === 'arc') second.angle = -second.angle; // travelled the other way
+  const segs = [first, second].filter((s) => segLength(s) > 0.05);
+  if (segs.some((s) => s.type === 'arc' && Math.abs(s.angle) > Math.PI * 1.2)) return null;
+  return segs;
+}
+
+// Smallest radius of a list of segments (Infinity when straight).
+export function minRadius(segs) {
+  return Math.min(Infinity, ...segs.filter((s) => s.type === 'arc').map((s) => s.r));
+}
+
+// Cut a list of segments into n parts of equal length.
+export function splitSegs(segs, n) {
+  const part = pathLength(segs) / n;
+  const out = [[]];
+  let room = part;
+  for (const seg of segs) {
+    let L = segLength(seg);
+    const cut = (len) => (seg.type === 'line' ? { type: 'line', len }
+      : { type: 'arc', r: seg.r, angle: (Math.sign(seg.angle) * len) / seg.r });
+    while (L > room + 1e-6 && out.length < n) {
+      out[out.length - 1].push(cut(room));
+      L -= room;
+      out.push([]);
+      room = part;
+    }
+    if (L > 1e-6) { out[out.length - 1].push(cut(L)); room -= L; }
+  }
+  return out;
+}
+
 // Sample a path every `step` mm (always includes both ends).
 export function samplePath(start, segs, step = 10) {
   const L = pathLength(segs);

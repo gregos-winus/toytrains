@@ -1,7 +1,7 @@
 // Application state: current layout, selection, tools, undo history,
 // persistence and a tiny event bus.
 
-import { createLayout, serialize, deserialize, touch, findPiece } from './model.js';
+import { createLayout, serialize, deserialize, touch, findPiece, pruneTrackRefs } from './model.js';
 
 const STORAGE_KEY = 'ho-layout-v1';
 const MAX_HISTORY = 120;
@@ -10,7 +10,7 @@ export class App {
   constructor() {
     this.listeners = new Map();
     this.layout = createLayout({ width: 2400, depth: 1200 });
-    this.selection = new Set();      // "p:<id>", "s:<id>", "t:<id>"
+    this.selection = new Set();      // "p:<id>", "s:<id>", "g:<id>", "t:<id>"
     this.tool = 'select';
     this.trackRef = null;            // catalogue piece being placed
     this.attachEp = 0;               // endpoint of new piece that connects
@@ -23,6 +23,10 @@ export class App {
     this.consist = [];
     this.trainDir = 1;
     this.running = true;
+    this.time = 13;                  // time of day, hours
+    this.clipboard = null;           // {pieces, scenery, signals, x, y}
+    this.joinFrom = null;            // {pid, ep} first end of a flexible track
+    this.signalKind = 'block';       // kind of signal being placed
     this.view = 'split';
     this.showRefs = true;
     this.showGrid = true;
@@ -73,9 +77,11 @@ export class App {
   // Call after any user modification of the layout.
   commit({ terrain = false } = {}) {
     touch(this.layout);
+    const gone = pruneTrackRefs(this.layout);
     this.snapshot();
     this.pruneSelection();
     this.emit('layout');
+    if (gone.length) this.emit('trains');
     if (terrain) this.emit('terrain');
     this.emit('selection');
     this.scheduleSave();
@@ -86,7 +92,8 @@ export class App {
     const layout = deserialize(JSON.parse(snap));
     // trains are not part of the undo history: keep the running ones when
     // their track still exists
-    layout.trains = trains.filter((t) => t.trail.every((e) => findPiece(layout, e.pid)));
+    layout.trains = trains;
+    pruneTrackRefs(layout);
     layout.nextId = Math.max(layout.nextId, this.layout.nextId);
     this.layout = layout;
     this.pruneSelection();
@@ -123,7 +130,8 @@ export class App {
       const id = +idStr;
       const ok = k === 'p' ? !!findPiece(L, id)
         : k === 's' ? L.scenery.some((s) => s.id === id)
-          : L.trains.some((t) => t.id === id);
+          : k === 'g' ? L.signals.some((s) => s.id === id)
+            : L.trains.some((t) => t.id === id);
       if (!ok) this.selection.delete(key);
     }
     if (this.anchor && !findPiece(L, this.anchor.pid)) this.anchor = null;
@@ -156,11 +164,16 @@ export class App {
     return this.layout.scenery.filter((s) => ids.has(s.id));
   }
 
+  selectedSignals() {
+    return this.layout.signals.filter((s) => this.selection.has(`g:${s.id}`));
+  }
+
   // -------------------------------------------------------------------- tools
   setTool(tool, opts = {}) {
     this.tool = tool;
     if (tool !== 'track') this.trackRef = null;
     if (tool !== 'scenery') this.sceneryId = null;
+    if (tool !== 'join') this.joinFrom = null;
     Object.assign(this, opts);
     this.emit('tool');
   }

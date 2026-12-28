@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TRACK_TYPES, trackType, pieceGeometry, R_TURNOUT } from '../js/catalog/tracks.js';
 import {
-  createLayout, createPiece, createAttached, worldEndpoints, connections, openEndpoints,
+  createLayout, createAttached, worldEndpoints, openEndpoints,
   serialize, deserialize, touch, applyBrush, terrainHeight, buildEmbankments,
 } from '../js/model.js';
 import { placeTrain, stepTrains, carPoses, reverseTrain, trainLength, kmhToMms } from '../js/sim.js';
@@ -103,7 +103,6 @@ test('oval closes and a train runs around it indefinitely', () => {
   train.throttle = 1;
   let travelled = 0;
   for (let i = 0; i < 3000; i++) {
-    const before = train.speed;
     stepTrains(layout, 1 / 60);
     travelled += train.speed / 60;
     assert.ok(train.speed >= 0);

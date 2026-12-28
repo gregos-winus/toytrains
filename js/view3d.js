@@ -1,27 +1,34 @@
-// 3D view (three.js): terrain, tracks, tunnels, bridges, scenery and trains.
+// 3D view (three.js): terrain, scenery, trains, lights and cameras. The track
+// itself is built in track3d.js.
 // Plan coordinates (x, y, height z) map to three.js (x, z, -y).
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { pieceGeometry, isSwitchable, GAUGE } from './catalog/tracks.js';
+import { pieceGeometry, isSwitchable } from './catalog/tracks.js';
 import { sceneryType } from './catalog/scenery.js';
 import { stock } from './catalog/rolling-stock.js';
 import {
-  worldEndpoints, PAINTS, WATER_LEVEL, trackSamples, tunnelPortals, VAULT_HEIGHT, VAULT_HALF_WIDTH,
-  terrainHeight, TUNNEL_CLEARANCE,
+  findPiece, routePose, terrainHeight, trackSamples, PAINTS, WATER_LEVEL, TUNNEL_CLEARANCE,
 } from './model.js';
-import { carPoses, nearestTrackPoint } from './sim.js';
-import { toggleSwitch } from './editor.js';
-import { carveTerrain, terrainIndices, CLASS_NONE } from './carve.js';
-import { buildScenery, buildStock, buildPortal, animateStock, mat } from './models3d.js';
+import { carPoses, nearestTrackPoint, pathAhead } from './sim.js';
+import { toggleSwitch, cycleSignal, SIGNAL_OFFSET } from './editor.js';
+import { carveTerrain, carvedHeight, terrainIndices, CLASS_NONE } from './carve.js';
+import {
+  buildScenery, buildStock, buildSignal, setSignalAspect, animateStock, setNight, mat, tm,
+} from './models3d.js';
+import { buildTrack, buildSwitch, instances, RAIL_TOP } from './track3d.js';
 import * as TX from './textures.js';
 
-const BALLAST_Z = 3;       // top of ballast above track base height
-const RAIL_BASE = 3.8;     // bottom of rail
-const RAIL_H = 2.2;        // code 100 ≈ 2.5 mm
 const BOARD_BOTTOM = -180;
-const BRIDGE_GAP = 20;     // track this far above the ground stands on a bridge
+const FLOOR = -760;        // the baseboard stands 76 cm high
+const BEAMS = 3;           // spot lights shared by the locomotives
+const FLASH = 1.6;         // s, how long a turnout shows its new route
+
+const smooth = (a, b, x) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
 
 export class View3D {
   constructor(app, container) {
@@ -29,11 +36,14 @@ export class View3D {
     this.container = container;
     this.visible = true;
     this.camMode = 'orbit';
+    this.night = 0;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    this.pixelRatio = Math.min(2, window.devicePixelRatio || 1);
+    renderer.setPixelRatio(this.pixelRatio);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.autoUpdate = false; // only redrawn when something moved
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.95;
@@ -42,80 +52,92 @@ export class View3D {
 
     const scene = new THREE.Scene();
     this.scene = scene;
-    scene.background = this.skyTexture();
-    scene.fog = new THREE.Fog('#c9dbe8', 7000, 22000);
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environmentIntensity = 0.35;
 
     this.camera = new THREE.PerspectiveCamera(42, 1, 5, 60000);
     this.controls = new OrbitControls(this.camera, renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.screenSpacePanning = true;
+    this.controls.addEventListener('start', () => { this.userView = true; });
 
-    scene.add(new THREE.HemisphereLight('#e4f0ff', '#6b5a44', 1.1));
+    this.hemi = new THREE.HemisphereLight('#e4f0ff', '#6b5a44', 1.1);
     const sun = new THREE.DirectionalLight('#fff1dc', 2.6);
     sun.castShadow = true;
     sun.shadow.mapSize.set(4096, 4096);
     sun.shadow.bias = -0.0003;
     sun.shadow.normalBias = 0.6;
-    scene.add(sun, sun.target);
     this.sun = sun;
+    scene.add(this.hemi, sun, sun.target);
 
-    // the room: parquet floor
+    // the room: parquet floor and a painted backdrop all around
     const parquet = TX.parquet();
     parquet.repeat.set(60, 60);
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(40000, 40000), new THREE.MeshStandardMaterial({ map: parquet, roughness: 0.55 }));
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.y = -760;
-    floor.receiveShadow = true;
-    scene.add(floor);
+    this.floor = new THREE.Mesh(new THREE.CircleGeometry(1, 64), tm({ map: parquet, roughness: 0.55 }));
+    this.floor.rotation.x = -Math.PI / 2;
+    this.floor.receiveShadow = true;
+    this.backdropMat = new THREE.MeshBasicMaterial({ map: TX.backdrop(), side: THREE.BackSide, toneMapped: false });
+    this.backdrop = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 64, 1, true), this.backdropMat);
+    scene.add(this.floor, this.backdrop);
 
-    this.boardGroup = new THREE.Group();
-    this.trackGroup = new THREE.Group();
-    this.sceneryGroup = new THREE.Group();
-    this.trainGroup = new THREE.Group();
-    this.fxGroup = new THREE.Group();
-    scene.add(this.boardGroup, this.trackGroup, this.sceneryGroup, this.trainGroup, this.fxGroup);
-    this.trainObjs = new Map();
+    // spot lights are expensive: a few are shared by all the locomotives
+    this.beams = [];
+    for (let i = 0; i < BEAMS; i++) {
+      const spot = new THREE.SpotLight('#fff1d2', 0, 1300, 0.5, 0.6, 0.7);
+      scene.add(spot, spot.target);
+      this.beams.push(spot);
+    }
+
+    this.groundMat = new THREE.MeshStandardMaterial({
+      vertexColors: true, map: TX.groundDetail(), normalMap: TX.groundNormal(), normalScale: new THREE.Vector2(0.6, 0.6),
+      roughness: 0.97, side: THREE.DoubleSide,
+    });
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: '#2d5f7e', transparent: true, opacity: 0.82, roughness: 0.06, metalness: 0.15,
+      normalMap: TX.waterNormal(), normalScale: new THREE.Vector2(0.35, 0.35),
+    });
+    const glow = { map: TX.glowTexture(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending };
+    this.haloMat = new THREE.PointsMaterial({ ...glow, color: '#ffdf9e', size: 46, opacity: 0 });
+    this.poolMat = new THREE.MeshBasicMaterial({ ...glow, color: '#ffcf80', opacity: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+
+    for (const name of ['board', 'track', 'switch', 'signal', 'scenery', 'train', 'fx']) {
+      this[`${name}Group`] = new THREE.Group();
+      scene.add(this[`${name}Group`]);
+    }
+    this.vehicles = new Map();   // key -> 3D vehicle in use
+    this.spare = new Map();      // reference -> vehicles ready to be reused
+    this.switches = new Map();   // piece id -> rails and lantern
+    this.signals = new Map();    // signal id -> 3D signal
+    this.flashes = new Map();    // piece id -> seconds left
     this.odo = new Map();
     this.tunnelK = new Map();
     this.puffs = [];
 
     this.dirtyStatic = true;
-    this.dirtyScenery = true;
     this.lastLive = 0;
     const live = () => { this.liveDirty = true; };
-    app.on('layout', () => { this.dirtyStatic = true; this.dirtyScenery = true; });
-    app.on('terrain', () => { this.dirtyStatic = true; this.dirtyScenery = true; });
+    const changed = () => { this.dirtyStatic = true; };
+    app.on('layout', changed);
+    app.on('terrain', changed);
     app.on('layout-live', live);
     app.on('terrain-live', live);
+    app.on('signals', () => { this.dirtySignals = true; });
+    app.on('tool', () => { this.shadowDirty = true; });
+    app.on('switch', (piece) => {
+      if (piece && this.switches.has(piece.id)) this.updateSwitch(piece, true);
+      else this.dirtyStatic = true;
+    });
 
     this.raycaster = new THREE.Raycaster();
     renderer.domElement.addEventListener('pointerdown', (e) => { this.downAt = { x: e.clientX, y: e.clientY }; });
     renderer.domElement.addEventListener('pointerup', (e) => this.onClick(e));
 
+    this.setTime(app.time);
+    app.on('time', () => this.setTime(app.time));
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
     this.resetCamera();
-  }
-
-  skyTexture() {
-    const c = document.createElement('canvas');
-    c.width = 16; c.height = 256;
-    const ctx = c.getContext('2d');
-    const g = ctx.createLinearGradient(0, 0, 0, 256);
-    g.addColorStop(0, '#7fa8d1');
-    g.addColorStop(0.45, '#bcd4ea');
-    g.addColorStop(0.55, '#dfe6ea');
-    g.addColorStop(1, '#bfb8aa');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 16, 256);
-    const t = new THREE.CanvasTexture(c);
-    t.mapping = THREE.EquirectangularReflectionMapping;
-    t.colorSpace = THREE.SRGBColorSpace;
-    return t;
   }
 
   resize() {
@@ -125,35 +147,75 @@ export class View3D {
     this.renderer.setSize(this.w, this.h);
     this.camera.aspect = this.w / this.h;
     this.camera.updateProjectionMatrix();
+    if (!this.userView && this.camMode === 'orbit') this.resetCamera();
+    // resizing clears the picture, and the next frame comes too late
+    if (this.terrainMesh && this.visible) this.renderer.render(this.scene, this.camera);
   }
 
+  // Frame the whole baseboard.
   resetCamera() {
     const b = this.app.layout.board;
     const cx = b.w / 2, cz = -b.d / 2;
     const vfov = (this.camera.fov * Math.PI) / 180;
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect);
     const dist = Math.max((b.w * 0.55) / Math.tan(hfov / 2), (b.d * 1.1) / Math.tan(vfov / 2)) * 0.95;
-    const elev = 0.85; // radians above the horizon
+    const elev = 0.78; // radians above the horizon
     this.camera.position.set(cx, Math.sin(elev) * dist, cz + Math.cos(elev) * dist);
     this.controls.target.set(cx, 0, cz);
     this.controls.update();
-    this.updateSun();
+    this.userView = false;
+    this.placeRoom();
   }
 
-  updateSun() {
+  placeRoom() {
     const b = this.app.layout.board;
-    const cx = b.w / 2, cz = -b.d / 2;
     const span = Math.max(b.w, b.d);
-    this.sun.position.set(cx - span * 0.45, span * 1.1, cz + span * 0.55);
-    this.sun.target.position.set(cx, 0, cz);
+    const cx = b.w / 2, cz = -b.d / 2;
+    const radius = Math.max(5200, span * 1.5), height = radius * 0.62;
+    this.floor.scale.setScalar(radius);
+    this.floor.position.set(cx, FLOOR, cz);
+    this.floor.material.map.repeat.setScalar(radius / 340);
+    this.backdrop.scale.set(radius, height, radius);
+    this.backdrop.position.set(cx, FLOOR + height / 2, cz);
     const cam = this.sun.shadow.camera;
     cam.left = -span * 0.75; cam.right = span * 0.75; cam.top = span * 0.75; cam.bottom = -span * 0.75;
     cam.near = 10; cam.far = span * 4;
     cam.updateProjectionMatrix();
+    this.setTime(this.app.time);
+  }
+
+  // Lighting for a time of day in hours (sunrise at 6, sunset at 20).
+  setTime(hours) {
+    const b = this.app.layout.board;
+    const span = Math.max(b.w, b.d);
+    const cx = b.w / 2, cz = -b.d / 2;
+    const arc = ((hours - 6) / 14) * Math.PI;
+    const up = hours > 6 && hours < 20 ? Math.sin(arc) : 0;
+    const day = smooth(0, 0.42, up);
+    const low = 1 - smooth(0.05, 0.6, up); // golden hour
+    this.night = 1 - day;
+    // the sun runs from east to west; at night a faint moon takes over
+    const h = Math.max(0.28, up);
+    const side = day > 0.02 ? Math.cos(arc) : 0.5;
+    this.sun.position.set(cx + span * 1.1 * side - span * 0.25, span * 1.25 * h, cz + span * 0.6);
+    this.sun.target.position.set(cx, 0, cz);
+    this.sun.color.set('#fff3e0').lerp(new THREE.Color('#ff9a4a'), low * 0.75).lerp(new THREE.Color('#8fb0ff'), this.night);
+    this.sun.intensity = 0.32 + 2.4 * day;
+    this.hemi.color.set('#e4f0ff').lerp(new THREE.Color('#3a5088'), this.night);
+    this.hemi.groundColor.set('#6b5a44').lerp(new THREE.Color('#0d1020'), this.night);
+    this.hemi.intensity = 0.32 + 0.8 * day;
+    this.scene.environmentIntensity = 0.03 + 0.32 * day;
+    this.backdropMat.color.set('#ffffff').lerp(new THREE.Color('#ffc79a'), low * day * 0.8).lerp(new THREE.Color('#0b1328'), this.night);
+    this.scene.background = this.backdropMat.color.clone().multiplyScalar(0.72);
+    this.haloMat.opacity = 0.75 * this.night;
+    this.poolMat.opacity = 0.5 * this.night;
+    setNight(this.night);
+    this.shadowDirty = true;
   }
 
   setCamMode(mode) {
     this.camMode = mode;
+    this.userView = true;
     this.controls.enabled = mode === 'orbit';
     if (mode === 'orbit') {
       const dir = new THREE.Vector3();
@@ -167,7 +229,7 @@ export class View3D {
   clear(group) {
     for (const c of [...group.children]) {
       group.remove(c);
-      c.traverse?.((o) => { if (o.geometry && !o.userData.keepGeo) o.geometry.dispose(); });
+      c.traverse((o) => { if (o.geometry && !o.userData.shared) o.geometry.dispose(); o.dispose?.(); });
     }
   }
 
@@ -177,19 +239,34 @@ export class View3D {
     this.samples = trackSamples(L, 8);
     this.carve = carveTerrain(L, this.samples);
     this.buildTerrain();
-    this.buildTracks();
+    this.clear(this.trackGroup);
+    const { group, ballast } = buildTrack(L, this.samples, (x, y) => this.groundAt(x, y));
+    this.trackGroup.add(group);
+    this.ballastMesh = ballast;
+    this.clear(this.switchGroup);
+    this.switches.clear();
+    for (const p of L.pieces) if (isSwitchable(pieceGeometry(p))) this.updateSwitch(p);
+    this.buildScenery();
+    this.buildSignals();
+    this.shadowDirty = true;
+  }
+
+  updateSwitch(piece, flash = false) {
+    const old = this.switches.get(piece.id);
+    if (old) {
+      this.switchGroup.remove(old);
+      old.traverse((o) => o.geometry?.dispose());
+    }
+    const obj = buildSwitch(piece, this.samples.filter((r) => r.pid === piece.id));
+    this.switchGroup.add(obj);
+    this.switches.set(piece.id, obj);
+    if (flash) this.flashes.set(piece.id, FLASH);
+    this.shadowDirty = true;
   }
 
   // Height of the rendered (carved) terrain.
   groundAt(x, y) {
-    const c = this.carve;
-    if (!c) return 0;
-    const fx = Math.min(Math.max(x / c.cell, 0), c.nx - 1.001), fy = Math.min(Math.max(y / c.cell, 0), c.ny - 1.001);
-    const i = Math.floor(fx), j = Math.floor(fy), tx = fx - i, ty = fy - j;
-    const H = c.heights, n = c.nx;
-    const a = H[j * n + i] * (1 - tx) + H[j * n + i + 1] * tx;
-    const b = H[(j + 1) * n + i] * (1 - tx) + H[(j + 1) * n + i + 1] * tx;
-    return a * (1 - ty) + b * ty;
+    return this.carve ? carvedHeight(this.carve, x, y) : 0;
   }
 
   buildTerrain() {
@@ -230,10 +307,7 @@ export class View3D {
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     geo.setIndex(terrainIndices(c));
     geo.computeVertexNormals();
-    const terrain = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-      vertexColors: true, map: TX.groundDetail(), normalMap: TX.groundNormal(), normalScale: new THREE.Vector2(0.6, 0.6),
-      roughness: 0.97, side: THREE.DoubleSide,
-    }));
+    const terrain = new THREE.Mesh(geo, this.groundMat);
     terrain.receiveShadow = true;
     terrain.castShadow = true;
     g.add(terrain);
@@ -262,7 +336,7 @@ export class View3D {
     sg.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(sideUV), 2));
     sg.computeVertexNormals();
     const plywood = TX.planks('#8a6a48', 19);
-    const sides = new THREE.Mesh(sg, new THREE.MeshStandardMaterial({ map: plywood, roughness: 0.75, side: THREE.DoubleSide }));
+    const sides = new THREE.Mesh(sg, tm({ map: plywood, roughness: 0.75, side: THREE.DoubleSide }));
     sides.castShadow = true;
     sides.receiveShadow = true;
     g.add(sides);
@@ -280,15 +354,8 @@ export class View3D {
     for (const h of heights) minH = Math.min(minH, h);
     this.water = null;
     if (minH < WATER_LEVEL) {
-      const wn = TX.waterNormal();
-      wn.repeat.set(L.board.w / 300, L.board.d / 300);
-      const water = new THREE.Mesh(
-        new THREE.PlaneGeometry(L.board.w, L.board.d),
-        new THREE.MeshStandardMaterial({
-          color: '#2d5f7e', transparent: true, opacity: 0.82, roughness: 0.06, metalness: 0.15,
-          normalMap: wn, normalScale: new THREE.Vector2(0.35, 0.35),
-        }),
-      );
+      this.waterMat.normalMap.repeat.set(L.board.w / 300, L.board.d / 300);
+      const water = new THREE.Mesh(new THREE.PlaneGeometry(L.board.w, L.board.d), this.waterMat);
       water.rotation.x = -Math.PI / 2;
       water.position.set(L.board.w / 2, WATER_LEVEL, -L.board.d / 2);
       water.receiveShadow = true;
@@ -296,7 +363,6 @@ export class View3D {
       this.water = water;
     }
     this.buildTufts();
-    this.updateSun();
   }
 
   // Grass tufts scattered on grass and meadow areas.
@@ -339,7 +405,7 @@ export class View3D {
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     geo.setIndex(idx);
     geo.computeVertexNormals();
-    const matT = new THREE.MeshStandardMaterial({ map: TX.tuftTexture(), color: '#b8c8a0', alphaTest: 0.45, side: THREE.DoubleSide, roughness: 1 });
+    const matT = tm({ map: TX.tuftTexture(), alphaTest: 0.45, side: THREE.DoubleSide, roughness: 1 });
     const im = new THREE.InstancedMesh(geo, matT, list.length);
     const up = new THREE.Vector3(0, 1, 0);
     list.forEach((t, i) => {
@@ -353,331 +419,149 @@ export class View3D {
     this.boardGroup.add(im);
   }
 
-  // ================================================================ tracks
-  buildTracks() {
-    const g = this.trackGroup;
-    this.clear(g);
-    const L = this.app.layout;
-    const ballast = [], ballastUV = [], railTop = [], railSide = [], vault = [], vaultUV = [], girders = [];
-    const sleepers = [], piers = [];
-    const extras = [];
-    const V = (p, off, dz) => [p.x - Math.sin(p.a) * off, p.z + dz, -(p.y + Math.cos(p.a) * off)];
-    const quad = (arr, a, b, c, d) => arr.push(...a, ...b, ...c, ...a, ...c, ...d);
-    const quadUV = (arr, u0, u1, v0, v1) => arr.push(u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1);
-
-    // spatial index of samples to avoid piers standing on lower tracks
-    const grid = new Map();
-    for (const r of this.samples) for (const p of r.pts) {
-      const k = `${Math.floor(p.x / 50)},${Math.floor(p.y / 50)}`;
-      if (!grid.has(k)) grid.set(k, []);
-      grid.get(k).push(p);
-    }
-    const trackBelow = (p) => {
-      const cx = Math.floor(p.x / 50), cy = Math.floor(p.y / 50);
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        for (const q of grid.get(`${cx + dx},${cy + dy}`) || []) {
-          if (q.z < p.z - 30 && Math.hypot(q.x - p.x, q.y - p.y) < 34) return true;
-        }
-      }
-      return false;
-    };
-
-    this.portalWalls = this.groupPortals();
-    const behindWall = (p) => this.portalWalls.some((w) => {
-      const dx = p.x - w.x, dy = p.y - w.y;
-      const along = dx * Math.cos(w.a) + dy * Math.sin(w.a);
-      const lat = -dx * Math.sin(w.a) + dy * Math.cos(w.a);
-      return along < 2 && along > -140 && Math.abs(lat) < w.width / 2 && Math.abs(p.z - w.z) < 20;
-    });
-    const byPiece = new Map();
-    for (const r of this.samples) {
-      if (!byPiece.has(r.pid)) byPiece.set(r.pid, []);
-      byPiece.get(r.pid).push(r);
-    }
-
-    for (const piece of L.pieces) {
-      const geo = pieceGeometry(piece);
-      if (!geo) continue;
-      const active = geo.states[piece.state || 0] || geo.states[0];
-      const routes = byPiece.get(piece.id) || [];
-      const multi = ['turnout', 'threeway', 'curvedturnout'].includes(geo.kind);
-      for (const r of routes) {
-        const pts = r.pts;
-        let dist = 0;
-        for (let i = 0; i < pts.length - 1; i++) {
-          const a = pts[i], b = pts[i + 1];
-          const seg = Math.hypot(b.x - a.x, b.y - a.y);
-          const u0 = dist / 40, u1 = (dist + seg) / 40;
-          dist += seg;
-          // ballast bed: slope, top, slope
-          quad(ballast, V(a, 19, 0), V(b, 19, 0), V(b, 14.5, BALLAST_Z), V(a, 14.5, BALLAST_Z)); quadUV(ballastUV, u0, u1, 0, 0.12);
-          quad(ballast, V(a, 14.5, BALLAST_Z), V(b, 14.5, BALLAST_Z), V(b, -14.5, BALLAST_Z), V(a, -14.5, BALLAST_Z)); quadUV(ballastUV, u0, u1, 0.12, 0.85);
-          quad(ballast, V(a, -14.5, BALLAST_Z), V(b, -14.5, BALLAST_Z), V(b, -19, 0), V(a, -19, 0)); quadUV(ballastUV, u0, u1, 0.85, 0.97);
-          // rails: bright running surface, rusty sides
-          for (const off of [GAUGE / 2, -GAUGE / 2]) {
-            const t0 = RAIL_BASE + RAIL_H;
-            quad(railTop, V(a, off + 0.55, t0), V(b, off + 0.55, t0), V(b, off - 0.55, t0), V(a, off - 0.55, t0));
-            quad(railSide, V(a, off + 0.7, RAIL_BASE), V(b, off + 0.7, RAIL_BASE), V(b, off + 0.55, t0), V(a, off + 0.55, t0));
-            quad(railSide, V(a, off - 0.55, t0), V(b, off - 0.55, t0), V(b, off - 0.7, RAIL_BASE), V(a, off - 0.7, RAIL_BASE));
-          }
-          // tunnel vault
-          if ((a.tunnel || behindWall(a)) && (b.tunnel || behindWall(b))) {
-            const prof = vaultProfile();
-            for (let k = 0; k < prof.length - 1; k++) {
-              const [o0, h0] = prof[k], [o1, h1] = prof[k + 1];
-              quad(vault, V(a, o0, h0), V(b, o0, h0), V(b, o1, h1), V(a, o1, h1));
-              vaultUV.push(...[u0, h0 / 40, u1, h0 / 40, u1, h1 / 40, u0, h0 / 40, u1, h1 / 40, u0, h1 / 40]);
-            }
-          }
-          // plate girders on bridges
-          const ga = a.z - a.ground > BRIDGE_GAP && !a.tunnel, gb = b.z - b.ground > BRIDGE_GAP && !b.tunnel;
-          if (ga && gb) {
-            for (const off of [20.5, -20.5]) {
-              quad(girders, V(a, off, -16), V(b, off, -16), V(b, off, 6), V(a, off, 6));
-            }
-            quad(girders, V(a, 20.5, -16), V(b, 20.5, -16), V(b, -20.5, -16), V(a, -20.5, -16));
-          }
-        }
-        // sleepers
-        if (!multi || r.ri === 0) {
-          const len = pts.length > 1 ? r.pts[r.pts.length - 1].s : 0;
-          const n = Math.floor(len / 7.2);
-          for (let i = 0; i < n; i++) {
-            const k = ((i + 0.5) / n) * (pts.length - 1);
-            const a = pts[Math.floor(k)], b = pts[Math.min(pts.length - 1, Math.floor(k) + 1)], f = k - Math.floor(k);
-            sleepers.push({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f, a: a.a, wide: multi });
-          }
-        }
-        // piers
-        const step = Math.max(1, Math.round(150 / 8));
-        for (let i = 0; i < pts.length; i += step) {
-          const p = pts[i];
-          if (p.tunnel || p.z - p.ground <= BRIDGE_GAP) continue;
-          if (trackBelow(p)) continue;
-          piers.push({ x: p.x, y: p.y, a: p.a, top: p.z - 16, bottom: Math.min(p.ground, this.groundAt(p.x, p.y)) - 4 });
-        }
-        void active;
-      }
-      if (geo.electric) {
-        const e = worldEndpoints(piece)[0];
-        const inward = e.a + Math.PI;
-        const side = geo.hand && geo.hand < 0 ? 1 : -1;
-        extras.push({ kind: 'motor', x: e.x + Math.cos(inward) * 25 - Math.sin(inward) * 27 * side, y: e.y + Math.sin(inward) * 25 + Math.cos(inward) * 27 * side, z: e.z, a: inward });
-      }
-      if (geo.kind === 'buffer') {
-        const e = worldEndpoints(piece).find((x) => x.buffer);
-        extras.push({ kind: 'buffer', x: e.x, y: e.y, z: e.z, a: e.a });
-      }
-    }
-
-    const mk = (arr, material, uvArr = null, cast = false) => {
-      if (!arr.length) return null;
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(arr), 3));
-      if (uvArr) geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvArr), 2));
-      geo.computeVertexNormals();
-      const m = new THREE.Mesh(geo, material);
-      m.receiveShadow = true;
-      m.castShadow = cast;
-      g.add(m);
-      return m;
-    };
-    this.ballastMesh = mk(ballast, new THREE.MeshStandardMaterial({ map: TX.gravel(), roughness: 1, side: THREE.DoubleSide, bumpMap: TX.gravel(), bumpScale: 0.6 }), ballastUV, true);
-    mk(railTop, new THREE.MeshStandardMaterial({ color: '#d7d9dc', metalness: 0.9, roughness: 0.22, side: THREE.DoubleSide }));
-    mk(railSide, new THREE.MeshStandardMaterial({ color: '#6b4a34', metalness: 0.3, roughness: 0.75, side: THREE.DoubleSide }));
-    mk(vault, new THREE.MeshStandardMaterial({ map: TX.stone('#5a5650'), color: '#2b2926', roughness: 1, envMapIntensity: 0, side: THREE.DoubleSide }), vaultUV, true);
-    mk(girders, new THREE.MeshStandardMaterial({ color: '#3f4a52', metalness: 0.5, roughness: 0.55, side: THREE.DoubleSide }), null, true);
-
-    if (sleepers.length) {
-      const sg = new THREE.BoxGeometry(2.6, 1.0, 27);
-      const im = new THREE.InstancedMesh(sg, new THREE.MeshStandardMaterial({ map: TX.sleeperWood(), roughness: 0.9 }), sleepers.length);
-      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3();
-      const up = new THREE.Vector3(0, 1, 0);
-      sleepers.forEach((p, i) => {
-        q.setFromAxisAngle(up, p.a);
-        v.set(p.x, p.z + BALLAST_Z + 0.4, -p.y);
-        m4.compose(v, q, new THREE.Vector3(1, 1, p.wide ? 1.9 : 1));
-        im.setMatrixAt(i, m4);
-      });
-      im.receiveShadow = true;
-      g.add(im);
-    }
-    if (piers.length) {
-      const pg = new THREE.BoxGeometry(18, 1, 42);
-      const im = new THREE.InstancedMesh(pg, new THREE.MeshStandardMaterial({ map: TX.stone('#a39c90'), roughness: 0.95 }), piers.length);
-      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), s = new THREE.Vector3();
-      const up = new THREE.Vector3(0, 1, 0);
-      piers.forEach((p, i) => {
-        const h = Math.max(1, p.top - p.bottom);
-        q.setFromAxisAngle(up, p.a);
-        v.set(p.x, p.bottom + h / 2, -p.y);
-        s.set(1, h, 1);
-        m4.compose(v, q, s);
-        im.setMatrixAt(i, m4);
-      });
-      im.castShadow = true;
-      im.receiveShadow = true;
-      g.add(im);
-    }
-    for (const w of this.portalWalls) {
-      const portal = buildPortal(w.height, 0, w.width, w.offs);
-      portal.position.set(w.x, w.z - 1, -w.y);
-      portal.rotation.y = w.a;
-      g.add(portal);
-    }
-    for (const x of extras) {
-      let m;
-      if (x.kind === 'motor') {
-        m = new THREE.Group();
-        m.add(Object.assign(new THREE.Mesh(new THREE.BoxGeometry(34, 9, 15), mat('#2f2f2f', { roughness: 0.5 })), { castShadow: true }));
-        const cover = new THREE.Mesh(new THREE.BoxGeometry(30, 2, 12), mat('#4a4a4a'));
-        cover.position.y = 5;
-        m.add(cover);
-        m.position.set(x.x, x.z + 4.5, -x.y);
-      } else {
-        m = new THREE.Group();
-        const beam = new THREE.Mesh(new THREE.BoxGeometry(4, 8, 30), mat('#c0392b'));
-        beam.position.set(-4, 14, 0);
-        const plate = new THREE.Mesh(new THREE.BoxGeometry(1, 5, 26), mat('#f2f2f2'));
-        plate.position.set(-1.8, 14, 0);
-        m.add(beam, plate);
-        for (const s of [-1, 1]) {
-          const post = new THREE.Mesh(new THREE.BoxGeometry(20, 2.5, 2.5), mat('#3a3a3a'));
-          post.position.set(-11, 9, s * 8.25);
-          post.rotation.z = -0.55;
-          m.add(post);
-        }
-        m.position.set(x.x, x.z, -x.y);
-      }
-      m.rotation.y = x.a;
-      m.traverse((o) => { o.castShadow = true; });
-      g.add(m);
-    }
-  }
-
-  // Tunnel mouths; neighbouring parallel mouths share one head wall.
-  groupPortals() {
-    const portals = tunnelPortals(this.samples);
-    const used = new Set();
-    const walls = [];
-    for (let i = 0; i < portals.length; i++) {
-      if (used.has(i)) continue;
-      const group = [portals[i]];
-      used.add(i);
-      for (let j = i + 1; j < portals.length; j++) {
-        const q = portals[j];
-        if (used.has(j)) continue;
-        const da = Math.abs(Math.atan2(Math.sin(q.a - portals[i].a), Math.cos(q.a - portals[i].a)));
-        if (da < 0.35 && Math.hypot(q.x - portals[i].x, q.y - portals[i].y) < 120 && Math.abs(q.z - portals[i].z) < 10) {
-          group.push(q);
-          used.add(j);
-        }
-      }
-      const a = portals[i].a;
-      // the wall stands at the outermost mouth
-      let cx = group.reduce((s, p) => s + p.x, 0) / group.length;
-      let cy = group.reduce((s, p) => s + p.y, 0) / group.length;
-      const along = group.map((p) => (p.x - cx) * Math.cos(a) + (p.y - cy) * Math.sin(a));
-      const shift = Math.max(...along);
-      cx += Math.cos(a) * shift;
-      cy += Math.sin(a) * shift;
-      const z = Math.min(...group.map((p) => p.z));
-      const top = Math.max(...group.map((p) => p.top));
-      const offs = group.map((p) => -(p.x - cx) * Math.sin(a) + (p.y - cy) * Math.cos(a));
-      const span = Math.max(...offs) - Math.min(...offs);
-      walls.push({ x: cx, y: cy, z, a, offs, width: 160 + span, height: Math.max(105, Math.min(320, top - z + 20)) });
-    }
-    return walls;
-  }
-
   // ================================================================ scenery
   buildScenery() {
     const g = this.sceneryGroup;
     this.clear(g);
     const L = this.app.layout;
+    const byKind = new Map();
+    const lamps = [];
     for (const s of L.scenery) {
       const st = sceneryType(s.kind);
       if (!st) continue;
-      const obj = buildScenery(st);
+      const k = s.scale || 1, rot = s.rot || 0;
+      const c = Math.cos(rot), sn = Math.sin(rot);
+      // models stand on the lowest point of their footprint
       let z = Infinity;
-      const k = s.scale || 1;
-      const c = Math.cos(s.rot || 0), sn = Math.sin(s.rot || 0);
       for (const [dx, dy] of [[0, 0], [-0.45, -0.45], [0.45, -0.45], [-0.45, 0.45], [0.45, 0.45]]) {
         const lx = dx * st.w * k, ly = dy * st.d * k;
         z = Math.min(z, this.groundAt(s.x + lx * c - ly * sn, s.y + lx * sn + ly * c));
       }
       if (s.z != null) z = s.z;
-      obj.position.set(s.x, z, -s.y);
-      obj.rotation.y = s.rot || 0;
-      obj.scale.setScalar(k);
-      g.add(obj);
+      if (!byKind.has(s.kind)) byKind.set(s.kind, []);
+      byKind.get(s.kind).push({ pos: [s.x, z, -s.y], rot, scale: [k, k, k] });
+      for (const [gx, gy, gz] of prototype(st).glows) {
+        const x = s.x + (gx * c + gz * sn) * k, y = s.y + (gx * sn - gz * c) * k;
+        lamps.push([x, z + gy * k, -y, this.groundAt(x, y)]);
+      }
+    }
+    for (const [kind, items] of byKind) {
+      for (const part of prototype(sceneryType(kind)).parts) {
+        const im = instances(part.geometry, part.material, items, part.cast);
+        im.userData.shared = true;
+        g.add(im);
+      }
+    }
+    if (lamps.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(lamps.flatMap(([x, y, z]) => [x, y, z]), 3));
+      g.add(new THREE.Points(geo, this.haloMat));
+      const pool = new THREE.CircleGeometry(95, 24);
+      pool.rotateX(-Math.PI / 2);
+      const pools = instances(pool, this.poolMat, lamps.map(([x, , z, ground]) => ({ pos: [x, ground + 7, z], rot: 0, scale: [1, 1, 1] })), false);
+      pools.receiveShadow = false;
+      g.add(pools);
     }
   }
 
+  // ================================================================ signals
+  buildSignals() {
+    this.clear(this.signalGroup);
+    this.signals.clear();
+    const L = this.app.layout;
+    for (const sig of L.signals) {
+      const p = findPiece(L, sig.pid);
+      const g = p && pieceGeometry(p);
+      if (!g) continue;
+      const q = routePose(p, g, g.routes[sig.ri], sig.s);
+      const a = q.a + (sig.dir < 0 ? Math.PI : 0);
+      const x = q.x + Math.sin(a) * SIGNAL_OFFSET, y = q.y - Math.cos(a) * SIGNAL_OFFSET;
+      const obj = buildSignal(sig.kind);
+      obj.position.set(x, Math.min(q.z, Math.max(q.z - 14, this.groundAt(x, y))), -y);
+      obj.rotation.y = a;
+      this.signalGroup.add(obj);
+      this.signals.set(sig.id, obj);
+    }
+    this.dirtySignals = false;
+    this.shadowDirty = true;
+  }
+
   // ================================================================ trains
+  vehicle(key, ref) {
+    let obj = this.vehicles.get(key);
+    if (obj) return obj;
+    obj = this.spare.get(ref)?.pop() || buildStock(stock(ref));
+    obj.userData.ref = ref;
+    obj.rotation.order = 'YZX';
+    this.vehicles.set(key, obj);
+    this.trainGroup.add(obj);
+    this.shadowDirty = true;
+    return obj;
+  }
+
   updateTrains(dt) {
     const L = this.app.layout;
     const seen = new Set();
+    const beams = [];
     for (const train of L.trains) {
       const cars = carPoses(L, train);
-      // head lamps and interior lights come on while the train is in a tunnel
+      // lamps and interior lights come on at night and in tunnels
       const inTunnel = cars.some((c) => terrainHeight(L.terrain, c.x, c.y) > c.z + TUNNEL_CLEARANCE);
       const k0 = this.tunnelK.get(train.id) || 0;
       const k = k0 + ((inTunnel ? 1 : 0) - k0) * Math.min(1, dt * 5);
       this.tunnelK.set(train.id, k);
+      const dark = Math.max(k, this.night);
       const odo = train.odo || 0;
-      const last = this.odo.get(train.id) ?? odo;
-      const moved = odo - last;
+      const moved = odo - (this.odo.get(train.id) ?? odo);
       this.odo.set(train.id, odo);
+      if (moved) this.shadowDirty = true;
+      const powered = cars.some((c) => c.st?.kind === 'loco');
       cars.forEach((car, i) => {
-        const key = `${train.id}:${i}:${car.ref}`;
+        const key = `${train.id}:${car.index}:${car.ref}`;
         seen.add(key);
-        let obj = this.trainObjs.get(key);
-        if (!obj) {
-          obj = buildStock(stock(car.ref) || { style: 'box', length: car.length, color: '#999' });
-          this.trainObjs.set(key, obj);
-          this.trainGroup.add(obj);
-        }
-        obj.position.set(car.x, car.z + RAIL_BASE + RAIL_H, -car.y);
-        obj.rotation.order = 'YZX';
+        const obj = this.vehicle(key, car.ref);
+        const dir = car.flip ? -1 : 1;
+        obj.position.set(car.x, car.z + RAIL_TOP, -car.y);
         obj.rotation.y = car.a + (car.flip ? Math.PI : 0);
-        obj.rotation.z = car.flip ? -car.pitch : car.pitch;
-        const dirSign = car.flip ? -1 : 1;
+        obj.rotation.z = dir * car.pitch;
         const role = i === 0 ? 'head' : i === cars.length - 1 ? 'tail' : 'mid';
-        animateStock(obj, moved * dirSign, dirSign, true, k, role);
-        const ud0 = obj.userData;
-        if (ud0.kind === 'loco' && ud0.bodyLen) {
-          if (!ud0.spot) {
-            const spot = new THREE.SpotLight('#fff1d2', 0, 1400, 0.55, 0.5, 0);
-            spot.castShadow = false;
-            obj.add(spot, spot.target);
-            ud0.spot = spot;
-          }
-          const lead = dirSign > 0 ? 1 : -1;
-          ud0.spot.position.set(lead * (ud0.bodyLen / 2 + 3), ud0.lampY, 0);
-          ud0.spot.target.position.set(lead * (ud0.bodyLen / 2 + 500), -10, 0);
-          ud0.spot.intensity = role === 'head' ? 40 * k : 0;
-        }
-        // steam
+        animateStock(obj, moved * dir, dir, powered, dark, role);
         const ud = obj.userData;
-        if (ud.chimney && train.speed > 1) {
-          ud.smokeClock = (ud.smokeClock || 0) + dt;
-          const period = Math.max(0.07, 0.45 - train.speed / 900);
-          if (ud.smokeClock > period) {
-            ud.smokeClock = 0;
-            const p = new THREE.Vector3();
-            ud.chimney.getWorldPosition(p);
-            this.emitPuff(p.add(new THREE.Vector3(0, 8, 0)));
-          }
+        if (ud.bodyLen && role === 'head' && dark > 0.02) {
+          beams.push({ obj, dir, dark, rank: (train.id === this.app.activeTrain ? 2 : 0) + k });
         }
+        if (ud.chimney && train.speed > 1) this.steam(ud, train, dt);
       });
     }
-    for (const [key, obj] of this.trainObjs) {
-      if (!seen.has(key)) {
-        this.trainGroup.remove(obj);
-        this.trainObjs.delete(key);
-      }
+    for (const [key, obj] of this.vehicles) {
+      if (seen.has(key)) continue;
+      this.vehicles.delete(key);
+      this.trainGroup.remove(obj);
+      const ref = obj.userData.ref;
+      if (!this.spare.has(ref)) this.spare.set(ref, []);
+      this.spare.get(ref).push(obj);
+      this.shadowDirty = true;
     }
+    beams.sort((p, q) => q.rank - p.rank);
+    this.beams.forEach((spot, i) => {
+      const b = beams[i];
+      if (!b) { spot.intensity = 0; return; }
+      const { bodyLen, lampY } = b.obj.userData;
+      b.obj.updateMatrixWorld();
+      spot.position.set(b.dir * (bodyLen / 2 + 3), lampY, 0).applyMatrix4(b.obj.matrixWorld);
+      spot.target.position.set(b.dir * (bodyLen / 2 + 500), -10, 0).applyMatrix4(b.obj.matrixWorld);
+      spot.target.updateMatrixWorld();
+      spot.intensity = 620 * b.dark;
+    });
+  }
+
+  steam(ud, train, dt) {
+    ud.smokeClock = (ud.smokeClock || 0) + dt;
+    if (ud.smokeClock < Math.max(0.07, 0.45 - train.speed / 900)) return;
+    ud.smokeClock = 0;
+    const p = new THREE.Vector3();
+    ud.chimney.getWorldPosition(p);
+    this.emitPuff(p);
   }
 
   emitPuff(pos) {
@@ -717,41 +601,86 @@ export class View3D {
       return;
     }
     const train = L.trains.find((t) => t.id === this.app.activeTrain) || L.trains[0];
-    if (!train) return;
-    const cars = carPoses(L, train);
-    if (!cars.length) return;
-    const front = cars[0];
+    const front = train && carPoses(L, train)[0];
+    if (!front) return;
     const dir = new THREE.Vector3(Math.cos(front.a), 0, -Math.sin(front.a));
     const base = new THREE.Vector3(front.x, front.z + 10, -front.y);
     if (this.camMode === 'cab') {
-      const pos = base.clone().addScaledVector(dir, front.length / 2 + 4).add(new THREE.Vector3(0, 30, 0));
-      const look = pos.clone().addScaledVector(dir, 400).add(new THREE.Vector3(0, -10, 0));
+      const pos = base.clone().addScaledVector(dir, front.length / 2 + 4);
+      pos.y += 30;
+      // look at the track ahead rather than straight on in curves
+      const look = this.trackAhead(train, 260) || pos.clone().addScaledVector(dir, 400);
+      look.y += 22;
+      this._cab = this._cab && this._cabId === train.id ? this._cab.lerp(look, 1 - Math.exp(-dt * 6)) : look;
+      this._cabId = train.id;
       this.camera.position.copy(pos);
-      this.camera.lookAt(look);
-    } else {
-      const want = base.clone().addScaledVector(dir, -380).add(new THREE.Vector3(0, 170, 0));
-      const k = 1 - Math.exp(-dt * 3);
-      this.camera.position.lerp(want, k);
-      const look = base.clone().addScaledVector(dir, 150);
-      this._look = this._look ? this._look.lerp(look, k) : look;
-      this.camera.lookAt(this._look);
+      this.camera.lookAt(this._cab);
+      return;
     }
+    const want = base.clone().addScaledVector(dir, -380);
+    want.y = Math.max(want.y + 170, this.groundAt(want.x, -want.z) + 60);
+    const k = 1 - Math.exp(-dt * 3);
+    this.camera.position.lerp(want, k);
+    const look = base.clone().addScaledVector(dir, 150);
+    this._look = this._look ? this._look.lerp(look, k) : look;
+    this.camera.lookAt(this._look);
   }
 
+  trackAhead(train, dist) {
+    const path = pathAhead(this.app.layout, train.head, dist);
+    const seg = path[path.length - 1];
+    if (!seg) return null;
+    const p = findPiece(this.app.layout, seg.pid);
+    const g = pieceGeometry(p);
+    const q = routePose(p, g, g.routes[seg.ri], seg.s + seg.dir * Math.min(seg.len, dist - seg.d));
+    return new THREE.Vector3(q.x, q.z, -q.y);
+  }
+
+  // ============================================================ interaction
   onClick(e) {
     if (!this.downAt || Math.hypot(e.clientX - this.downAt.x, e.clientY - this.downAt.y) > 5) return;
     const r = this.renderer.domElement.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
-    this.raycaster.setFromCamera(ndc, this.camera);
-    const targets = [this.terrainMesh, this.ballastMesh].filter(Boolean);
-    const hit = this.raycaster.intersectObjects(targets, false)[0];
-    if (!hit) return;
-    const x = hit.point.x, y = -hit.point.z;
-    const tp = nearestTrackPoint(this.app.layout, x, y, 40);
-    if (tp) {
-      const piece = this.app.layout.pieces.find((p) => p.id === tp.pid);
-      if (piece && isSwitchable(pieceGeometry(piece))) toggleSwitch(this.app, piece.id);
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    // signals: nearest head on screen
+    const v = new THREE.Vector3();
+    for (const sig of this.app.layout.signals) {
+      const obj = this.signals.get(sig.id);
+      if (!obj) continue;
+      v.set(0, sig.kind === 'stop' ? 38 : 52, 0).applyMatrix4(obj.matrixWorld).project(this.camera);
+      if (v.z > 1) continue;
+      if (Math.hypot((v.x * 0.5 + 0.5) * r.width - px, (0.5 - v.y * 0.5) * r.height - py) < 14) {
+        cycleSignal(this.app, sig);
+        return;
+      }
     }
+    this.raycaster.setFromCamera(new THREE.Vector2((px / r.width) * 2 - 1, 1 - (py / r.height) * 2), this.camera);
+    const hit = this.raycaster.intersectObjects([this.terrainMesh, this.ballastMesh].filter(Boolean), false)[0];
+    if (!hit) return;
+    const tp = nearestTrackPoint(this.app.layout, hit.point.x, -hit.point.z, 40);
+    const piece = tp && findPiece(this.app.layout, tp.pid);
+    if (piece && isSwitchable(pieceGeometry(piece))) toggleSwitch(this.app, piece.id);
+  }
+
+  // PNG picture of the current view.
+  snapshot() {
+    this.renderer.render(this.scene, this.camera);
+    return new Promise((done) => { this.renderer.domElement.toBlob(done, 'image/png'); });
+  }
+
+  // Lower the resolution on slow machines, raise it back when possible.
+  adaptResolution(dt) {
+    this.frameTime = (this.frameTime ?? 1 / 60) * 0.95 + dt * 0.05;
+    this.sinceAdapt = (this.sinceAdapt || 0) + dt;
+    if (this.sinceAdapt < 3) return;
+    const max = Math.min(2, window.devicePixelRatio || 1);
+    let next = this.pixelRatio;
+    if (this.frameTime > 1 / 26) next = Math.max(0.6, this.pixelRatio * 0.8);
+    else if (this.frameTime < 1 / 55) next = Math.min(max, this.pixelRatio * 1.15);
+    if (Math.abs(next - this.pixelRatio) > 0.02) {
+      this.pixelRatio = next;
+      this.renderer.setPixelRatio(next);
+    }
+    this.sinceAdapt = 0;
   }
 
   frame(dt) {
@@ -761,30 +690,47 @@ export class View3D {
       this.liveDirty = false;
       this.lastLive = now;
       this.dirtyStatic = true;
-      this.dirtyScenery = true;
     }
-    if (this.dirtyStatic) { this.rebuildStatic(); this.dirtyStatic = false; }
-    if (this.dirtyScenery) { this.buildScenery(); this.dirtyScenery = false; }
+    if (this.dirtyStatic) { this.dirtyStatic = false; this.rebuildStatic(); }
+    if (this.dirtySignals) this.buildSignals();
+    for (const sig of this.app.layout.signals) {
+      const obj = this.signals.get(sig.id);
+      if (obj && obj.userData.aspect !== sig.aspect) {
+        obj.userData.aspect = sig.aspect;
+        setSignalAspect(obj, sig.aspect);
+      }
+    }
+    const operate = this.app.tool === 'operate';
+    for (const [pid, obj] of this.switches) {
+      const left = this.flashes.get(pid) || 0;
+      if (left > 0) this.flashes.set(pid, left - dt); else this.flashes.delete(pid);
+      obj.userData.ribbon.visible = operate || left > 0;
+    }
     if (this.water) {
-      const m = this.water.material.normalMap;
-      m.offset.x = (m.offset.x + dt * 0.01) % 1;
-      m.offset.y = (m.offset.y + dt * 0.006) % 1;
+      const { offset } = this.waterMat.normalMap;
+      offset.set((offset.x + dt * 0.01) % 1, (offset.y + dt * 0.006) % 1);
     }
     this.updateTrains(dt);
     this.updatePuffs(dt);
     this.updateCamera(dt);
+    this.renderer.shadowMap.needsUpdate = this.shadowDirty;
+    this.shadowDirty = false;
+    this.adaptResolution(dt); // before drawing: it clears the picture
     this.renderer.render(this.scene, this.camera);
   }
 }
 
-// Cross-section of a single-track vault: [lateral offset, height].
-function vaultProfile() {
-  const hw = VAULT_HALF_WIDTH, H = VAULT_HEIGHT;
-  const pts = [[hw, -1], [hw, H - hw]];
-  for (let i = 1; i < 10; i++) {
-    const t = (i / 10) * Math.PI;
-    pts.push([Math.cos(t) * hw, H - hw + Math.sin(t) * hw]);
+// Scenery models are built once and drawn as many times as needed.
+const prototypes = new Map();
+function prototype(st) {
+  let p = prototypes.get(st.id);
+  if (!p) {
+    const g = buildScenery(st);
+    p = {
+      glows: g.userData.glows,
+      parts: g.children.map((m) => ({ geometry: m.geometry, material: m.material, cast: m.castShadow })),
+    };
+    prototypes.set(st.id, p);
   }
-  pts.push([-hw, H - hw], [-hw, -1], [hw, -1.3]);
-  return pts;
+  return p;
 }

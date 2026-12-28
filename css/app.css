@@ -207,3 +207,48 @@ dialog#layouts-dlg::backdrop { background: rgba(0, 0, 0, 0.55); }
 .layout-card .lvl { color: #ffcf5c; font-size: 13px; }
 .layout-card .lvl em { color: var(--dim); font-style: normal; font-size: 11px; margin-left: 4px; }
 .layout-card .lvl em.size { float: right; color: var(--text); }
+
+/* driver's cab */
+#cab .train.rake { background: #1d2227; }
+#cab .status { font-size: 12px; min-height: 0; }
+#cab .status.wait { color: #ffcf5c; margin: 2px 0; }
+#cab .couple { background: #1d5f7a; border-color: #3fb8ff; }
+#cab .vehicles { display: flex; flex: 1; align-items: center; flex-wrap: wrap; gap: 1px; margin: 4px 0; min-width: 0; }
+#cab .veh { height: 15px; border-radius: 2px; border: 1px solid rgba(255, 255, 255, 0.35); font-size: 9px; line-height: 13px; text-align: center; color: #fff; text-shadow: 0 0 2px #000; }
+#cab .veh.loco { border-color: #ffd34d; }
+#cab .cut { padding: 0 1px; border: 0; background: none; font-size: 11px; opacity: 0.35; line-height: 1; }
+#cab .cut:hover, #cab .cut:focus-visible { opacity: 1; color: #ff8a80; }
+.row { display: flex; align-items: center; gap: 6px; }
+
+#cab .buttons button { white-space: nowrap; padding: 2px 6px; font-size: 11.5px; }
+/* only the active train shows all its controls */
+#cab .train:not(.active) .detail { display: none; }
+#cab .train:not(.active) { padding-bottom: 4px; }
+#right-panel { display: flex; flex-direction: column; }
+#right-panel .card { flex-shrink: 0; }
+#right-panel #props.filled { order: -1; border-color: var(--accent); }
+
+/* plan checks */
+.badge { font-size: 12px; font-weight: 700; padding: 1px 9px; border-radius: 10px; background: #1d6f3f; }
+.badge.warn { background: #8a5c10; color: #fff; }
+.badge.error { background: #9b2c30; }
+.issues { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.issue { text-align: left; font-size: 12px; padding: 4px 8px; border-left: 4px solid #5a6672; }
+.issue.warn { border-left-color: var(--warn); }
+.issue.error { border-left-color: var(--danger); }
+
+/* signalling items of the catalogue */
+.sigicon { width: 22px; height: 34px; border-radius: 4px; background: #111; border: 2px solid #ddd; display: grid; place-items: center; font-weight: 700; margin: 3px 0; }
+.sigicon.block { background: radial-gradient(circle at 50% 28%, #3ddc6a 0 5px, transparent 6px), radial-gradient(circle at 50% 72%, #ff4433 0 5px, transparent 6px), #111; }
+
+/* time of day and sound */
+.overlay.tr { top: 8px; right: 8px; background: rgba(20, 24, 30, 0.75); padding: 4px 8px; border-radius: 6px; }
+.ambience input[type=range] { width: 110px; accent-color: #ffcf5c; }
+.ambience #clock { font-size: 12px; font-variant-numeric: tabular-nums; min-width: 34px; }
+#export { max-width: 130px; }
+[hidden] { display: none !important; }
+
+#three-wrap { container-type: inline-size; }
+@container (max-width: 520px) {
+  .overlay.tr.ambience { top: auto; bottom: 8px; }
+}

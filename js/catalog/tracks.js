@@ -18,6 +18,7 @@ export const R2 = 420;
 export const R3 = 483.5;
 export const R4 = 547;
 export const R_TURNOUT = 647;       // branch radius of the 18° turnouts (= 6138)
+export const FLEX_LENGTH = 800;     // flexible track 6106
 
 const line = (len) => ({ type: 'line', len });
 const arc = (r, deg) => ({ type: 'arc', r, angle: deg * DEG });
@@ -146,6 +147,14 @@ export const TRACK_TYPES = [
     name: N('Adjustable straight 80–120 mm', 'Voie droite réglable 80–120 mm'),
     routes: [{ start: S(), segs: [line(100)] }],
   }),
+  // flexible track: the instance holds its own shape in `segs`
+  build({
+    ref: '6106', kind: 'flex', flex: true, len: FLEX_LENGTH,
+    name: N('Flexible track, up to 800 mm', 'Voie flexible, jusqu’à 800 mm'),
+    routes: [{ start: S(), segs: [line(FLEX_LENGTH)] }],
+  }),
+  straight('6112', 100, N('Uncoupling track 100 mm, electric', 'Voie de dételage 100 mm, électrique'), { kind: 'uncoupler', electric: true }),
+  straight('6114', 100, N('Uncoupling track 100 mm, manual', 'Voie de dételage 100 mm, manuelle'), { kind: 'uncoupler' }),
   build({
     ref: '6116', kind: 'buffer', name: N('Buffer stop track 105 mm', 'Voie heurtoir 105 mm'),
     routes: [{ start: S(), segs: [line(105)], bufferEnd: true }],
@@ -158,6 +167,7 @@ export const TRACK_TYPES = [
   curve('6131', R3, 18, N('Curve R3 483.5 mm, 18°', 'Courbe R3 483,5 mm, 18°')),
   curve('6133', R4, 18, N('Curve R4 547 mm, 18°', 'Courbe R4 547 mm, 18°')),
   curve('6138', R_TURNOUT, 18, N('Turnout curve R 647 mm, 18°', 'Courbe d’aiguillage R 647 mm, 18°')),
+  curve('6139', 788, 7.5, N('Curve R 788 mm, 7.5°', 'Courbe R 788 mm, 7,5°')),
   // --- turnouts
   turnout('6170', 1, false, N('Turnout left, manual, 18°', 'Aiguillage gauche, manuel, 18°')),
   turnout('6171', -1, false, N('Turnout right, manual, 18°', 'Aiguillage droit, manuel, 18°')),
@@ -177,7 +187,7 @@ export const TRACK_TYPES = [
 ];
 
 export const TRACK_GROUPS = [
-  { id: 'straight', name: N('Straights', 'Voies droites'), kinds: ['straight', 'buffer'] },
+  { id: 'straight', name: N('Straights', 'Voies droites'), kinds: ['straight', 'flex', 'uncoupler', 'buffer'] },
   { id: 'curve', name: N('Curves', 'Courbes'), kinds: ['curve'] },
   { id: 'turnout', name: N('Turnouts', 'Aiguillages'), kinds: ['turnout', 'curvedturnout', 'threeway'] },
   { id: 'crossing', name: N('Crossings & slips', 'Croisements & TJD'), kinds: ['crossing', 'doubleslip'] },
@@ -194,6 +204,7 @@ export function trackType(ref) {
 export function pieceGeometry(piece) {
   const t = byRef.get(piece.ref);
   if (!t) return null;
+  if (t.flex && piece.segs) return flexGeometry(t, piece.segs);
   if (!t.variable) return t;
   const len = Math.min(t.variable.max, Math.max(t.variable.min, piece.len || t.variable.def));
   const key = `${t.ref}:${len}`;
@@ -201,6 +212,18 @@ export function pieceGeometry(piece) {
   if (!g) {
     g = build({ ...t, routes: [{ start: S(), segs: [line(len)] }], len });
     variableCache.set(key, g);
+  }
+  return g;
+}
+
+// Geometry of a bent flexible track. The segments of a piece never change
+// once it is laid, so they serve as the cache key.
+const flexCache = new WeakMap();
+function flexGeometry(t, segs) {
+  let g = flexCache.get(segs);
+  if (!g) {
+    g = build({ ...t, states: undefined, routes: [{ start: S(), segs }], len: pathLength(segs) });
+    flexCache.set(segs, g);
   }
   return g;
 }

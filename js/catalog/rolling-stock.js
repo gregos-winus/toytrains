@@ -27,9 +27,9 @@ export const ROLLING_STOCK = [
     length: 120, vmax: 60, color: '#8e1b1b', color2: '#2a2a2a',
   },
   {
-    ref: '4234', kind: 'loco', style: 'diesel-hood', rw: 'DB', epoch: 'IV',
-    name: N('Diesel locomotive BR 218', 'Locomotive diesel BR 218'),
-    length: 189, vmax: 140, color: '#a4262c', color2: '#d9d4c7',
+    ref: '4234', kind: 'loco', style: 'diesel', rw: 'DB', epoch: 'IV',
+    name: N('Diesel locomotive BR 218 217-8 (TEE colours)', 'Locomotive diesel BR 218 217-8 (livrée TEE)'),
+    length: 189, vmax: 140, color: '#8c1c2b', color2: '#e8dcb5',
   },
   {
     ref: '4375', kind: 'loco', style: 'electric', rw: 'DB', epoch: 'IV',
@@ -60,8 +60,8 @@ export const ROLLING_STOCK = [
   },
   {
     ref: '5220', kind: 'wagon', style: 'flat', rw: 'DB', epoch: 'III',
-    name: N('Bolster wagon (Drehschemelwagen)', 'Wagon à traverse pivotante'),
-    length: 150, color: '#5a3a28',
+    name: N('Two-axle bolster wagon with timber', 'Wagon à traverse pivotante, chargé de bois'),
+    length: 99, color: '#5a3a28',
   },
 ];
 

@@ -3,6 +3,7 @@
 // is cached and recomputed when `layout.rev` changes.
 
 import { pieceGeometry } from './catalog/tracks.js';
+import { stock } from './catalog/rolling-stock.js';
 import { toWorld, normAngle, angleDiff, lerp, clamp } from './geom.js';
 
 export const FORMAT_VERSION = 1;
@@ -25,6 +26,7 @@ export function createLayout({ width = 2400, depth = 1200, name = '' } = {}) {
     board: { w: width, d: depth },
     pieces: [],
     scenery: [],
+    signals: [],
     trains: [],
     terrain: null,
     nextId: 1,
@@ -290,6 +292,25 @@ export function openEndpoints(layout) {
   return out;
 }
 
+// Drop trains and signals whose track has gone and keep positions inside
+// the pieces (their length may have been edited). Returns the trains removed.
+export function pruneTrackRefs(layout) {
+  const route = (e) => {
+    const p = findPiece(layout, e.pid);
+    return p && pieceGeometry(p).routes[e.ri];
+  };
+  const removed = [];
+  layout.trains = layout.trains.filter((t) => {
+    const ok = t.head && t.trail?.length && route(t.head) && t.trail.every(route);
+    if (!ok) { removed.push(t); return false; }
+    t.head.s = clamp(t.head.s, 0, route(t.head).len);
+    return true;
+  });
+  layout.signals = layout.signals.filter(route);
+  for (const s of layout.signals) s.s = clamp(s.s, 0, route(s).len);
+  return removed;
+}
+
 // Set the height of an endpoint and propagate to the connected endpoint.
 export function setEndpointHeight(layout, piece, ep, z) {
   piece.h[ep] = z;
@@ -344,8 +365,10 @@ export function serialize(layout) {
     board: { ...layout.board },
     pieces: layout.pieces.map((p) => ({ ...p, x: +p.x.toFixed(3), y: +p.y.toFixed(3), rot: +p.rot.toFixed(6) })),
     scenery: layout.scenery.map((s) => ({ ...s })),
+    signals: layout.signals.map(({ aspect, reserved, ...s }) => s),
     trains: layout.trains.map((tr) => ({
       id: tr.id, name: tr.name, consist: [...tr.consist],
+      ...(tr.flips?.some(Boolean) ? { flips: [...tr.flips] } : {}),
       head: { ...tr.head }, trail: tr.trail.map((e) => ({ ...e })), reversed: !!tr.reversed,
       shuttle: !!tr.shuttle,
     })),
@@ -367,9 +390,11 @@ export function deserialize(data) {
     return { ...p, h, state: p.state || 0 };
   });
   layout.scenery = (data.scenery || []).map((s) => ({ ...s }));
-  layout.trains = (data.trains || []).map((tr) => ({
+  layout.signals = (data.signals || []).map((s) => ({ ...s }));
+  layout.trains = (data.trains || []).filter((tr) => tr.consist?.length && tr.consist.every(stock)).map((tr) => ({
     ...tr, speed: 0, throttle: 0, trail: tr.trail || [], reversed: !!tr.reversed,
   }));
+  pruneTrackRefs(layout);
   if (data.terrain && data.terrain.nx === layout.terrain.nx && data.terrain.ny === layout.terrain.ny) {
     const hb = fromB64(data.terrain.heights);
     const q = new Int16Array(hb.buffer, hb.byteOffset, hb.byteLength / 2);
@@ -380,6 +405,7 @@ export function deserialize(data) {
   let maxId = 0;
   for (const p of layout.pieces) maxId = Math.max(maxId, p.id);
   for (const s of layout.scenery) maxId = Math.max(maxId, s.id);
+  for (const s of layout.signals) maxId = Math.max(maxId, s.id);
   for (const t of layout.trains) maxId = Math.max(maxId, t.id);
   layout.nextId = Math.max(data.nextId || 1, maxId + 1);
   return layout;

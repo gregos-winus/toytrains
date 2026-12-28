@@ -6,16 +6,21 @@ import { Panels } from './panels.js';
 import { initLang, setLang, getLang, applyI18n, t, tr } from './i18n.js';
 import { createLayout, serialize, deserialize, billOfMaterials, findPiece } from './model.js';
 import { trackType } from './catalog/tracks.js';
-import { stepTrains } from './sim.js';
+import { stepTrains, updateSignals } from './sim.js';
 import { LAYOUTS, layoutById } from './layouts/index.js';
-import { deleteSelection, rotateSelection, flipLast, removeLast } from './editor.js';
+import { deleteSelection, rotateSelection, flipLast, removeLast, copySelection, paste } from './editor.js';
+import { Sound } from './sound.js';
+import { shareLink, sharedLayout } from './share.js';
 import { DEG } from './geom.js';
 
 initLang();
 const app = new App();
 window.hoApp = app; // handy for debugging from the console
 
+try { app.time = +(localStorage.getItem('ho-time') ?? 13); } catch { /* ignore */ }
+
 const plan = new PlanView(app, document.getElementById('plan'));
+const sound = new Sound(app);
 let view3d = null;
 const panels = new Panels(app);
 
@@ -34,21 +39,43 @@ import('./view3d.js').then(({ View3D }) => {
 });
 
 // ------------------------------------------------------------ initial layout
+function openExample(def) {
+  const L = def.build();
+  L.name = tr(def.name);
+  show(L);
+}
+
+function show(layout) {
+  app.setLayout(layout);
+  plan.fit();
+  view3d?.resetCamera();
+}
+
 const saved = app.loadLocal();
 if (saved) app.setLayout(saved);
-else {
-  const def0 = layoutById('mainline');
-  const L0 = def0.build();
-  L0.name = tr(def0.name);
-  app.setLayout(L0);
+else openExample(layoutById('mainline'));
+
+// A layout received in a link replaces the current one only if agreed.
+async function openShared() {
+  if (!location.hash) return;
+  try {
+    const shared = await sharedLayout();
+    if (shared && (!saved || confirm(t('confirmShared', { name: shared.name || '?' })))) show(shared);
+  } catch (err) {
+    console.error(err);
+    alert(t('linkError'));
+  }
+  history.replaceState(null, '', location.pathname + location.search);
 }
+openShared();
+window.addEventListener('hashchange', openShared);
 
 // ------------------------------------------------------------------ top bar
 const $ = (id) => document.getElementById(id);
 
-function download(name, text, type = 'application/json') {
+function download(name, content, type = 'application/json') {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.href = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -61,9 +88,7 @@ function fileBase() {
 $('btn-new').onclick = () => {
   if (!confirm(t('confirmNew'))) return;
   const b = app.layout.board;
-  app.setLayout(createLayout({ width: b.w, depth: b.d }));
-  plan.fit();
-  view3d?.resetCamera();
+  show(createLayout({ width: b.w, depth: b.d }));
 };
 function renderLayoutList() {
   const list = $('layouts-list');
@@ -79,11 +104,7 @@ function renderLayoutList() {
     card.onclick = () => {
       if (!confirm(t('confirmExample'))) return;
       $('layouts-dlg').close();
-      const L = def.build();
-      L.name = tr(def.name);
-      app.setLayout(L);
-      plan.fit();
-      view3d?.resetCamera();
+      openExample(def);
     };
     list.append(card);
   }
@@ -97,19 +118,38 @@ $('file-input').onchange = async (e) => {
   e.target.value = '';
   if (!f) return;
   try {
-    app.setLayout(deserialize(JSON.parse(await f.text())));
-    plan.fit();
-    view3d?.resetCamera();
+    show(deserialize(JSON.parse(await f.text())));
   } catch (err) {
     console.error(err);
     alert(t('loadError'));
   }
 };
-$('btn-csv').onclick = () => {
+function partsCsv() {
   const rows = [['Fleischmann ref', 'Description', 'Quantity']];
   for (const b of billOfMaterials(app.layout)) rows.push([b.ref, tr(trackType(b.ref)?.name), b.count]);
-  const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(';')).join('\r\n');
-  download(`${fileBase()}-parts.csv`, `﻿${csv}`, 'text/csv');
+  return `\ufeff${rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(';')).join('\r\n')}`;
+}
+
+async function copyLink() {
+  const url = await shareLink(app.layout);
+  try {
+    await navigator.clipboard.writeText(url);
+    toast(t('linkCopied'));
+  } catch {
+    prompt(t('linkManual'), url); // clipboard not allowed
+  }
+}
+
+const EXPORTS = {
+  link: copyLink,
+  csv: () => download(`${fileBase()}-parts.csv`, partsCsv(), 'text/csv'),
+  plan: async () => download(`${fileBase()}-plan.png`, await plan.exportImage()),
+  photo: async () => { if (view3d) download(`${fileBase()}-3d.png`, await view3d.snapshot()); },
+};
+$('export').onchange = async (e) => {
+  const run = EXPORTS[e.target.value];
+  e.target.value = '';
+  await run?.();
 };
 $('btn-undo').onclick = () => app.undo();
 $('btn-redo').onclick = () => app.redo();
@@ -142,6 +182,25 @@ $('chk-refs').onchange = (e) => { app.showRefs = e.target.checked; plan.invalida
 $('chk-grid').onchange = (e) => { app.showGrid = e.target.checked; plan.invalidate(); };
 $('btn-fit').onclick = () => plan.fit();
 app.on('board', () => { plan.fit(); view3d?.resetCamera(); });
+
+// time of day and sound
+function showTime() {
+  const h = Math.floor(app.time) % 24, m = Math.round((app.time % 1) * 60) % 60;
+  $('time').value = app.time;
+  $('clock').textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+$('time').oninput = (e) => { app.time = +e.target.value; app.emit('time'); };
+app.on('time', showTime);
+$('time').onchange = () => { try { localStorage.setItem('ho-time', app.time); } catch { /* ignore */ } };
+$('btn-clock').onclick = () => { app.clock = !app.clock; $('btn-clock').classList.toggle('active', app.clock); };
+showTime();
+$('btn-sound').onclick = async () => {
+  const on = await sound.toggle();
+  $('btn-sound').textContent = on ? '🔊' : '🔇';
+  $('btn-sound').classList.toggle('active', on);
+};
+app.on('horn', (train) => { if (sound.on) sound.horn(train); else toast(t('soundOff')); });
+app.on('switch', () => sound.points());
 
 // language
 $('lang').value = getLang();
@@ -190,7 +249,8 @@ app.on('cursor', (p) => {
 // --------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
   const tag = e.target.tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // sliders keep the arrow keys, text fields keep everything
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || document.querySelector('dialog[open]')) return;
   const k = e.key;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && k.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.redo(); else app.undo(); return; }
@@ -201,7 +261,28 @@ window.addEventListener('keydown', (e) => {
     app.select([...app.layout.pieces.map((p) => `p:${p.id}`), ...app.layout.scenery.map((s) => `s:${s.id}`)]);
     return;
   }
-  if (k === ' ') { plan.spaceDown = true; return; }
+  if (mod && k.toLowerCase() === 'c') { if (copySelection(app)) toast(t('copied')); return; }
+  if (mod && k.toLowerCase() === 'v') { if (app.clipboard) { e.preventDefault(); paste(app, plan.mouse.x, plan.mouse.y); } return; }
+  if (mod && k.toLowerCase() === 'd') {
+    e.preventDefault();
+    if (copySelection(app)) paste(app, app.clipboard.x + 80, app.clipboard.y - 80);
+    return;
+  }
+  if (mod) return;
+  // a focused button must not be pressed again while panning with the space bar
+  if (k === ' ') { e.preventDefault(); plan.spaceDown = true; return; }
+  if (k === 'ArrowUp' || k === 'ArrowDown') {
+    const train = app.layout.trains.find((x) => x.id === app.activeTrain);
+    if (!train) return;
+    e.preventDefault();
+    train.throttle = Math.min(1, Math.max(0, Math.round((train.throttle || 0) * 20 + (k === 'ArrowUp' ? 1 : -1)) / 20));
+    return;
+  }
+  if (k === 'h' || k === 'H') {
+    const train = app.layout.trains.find((x) => x.id === app.activeTrain);
+    if (train) app.emit('horn', train);
+    return;
+  }
   if (k === 'Escape') {
     if (app.anchor || app.tool !== 'select') { app.anchor = null; app.lastChained = null; app.setTool('select'); }
     else app.clearSelection();
@@ -230,36 +311,63 @@ window.addEventListener('keydown', (e) => {
   }
   if (k === 'r' || k === 'R') { rotateSelection(app, (e.shiftKey ? 1 : -1) * 90 * DEG); }
 });
-window.addEventListener('keyup', (e) => { if (e.key === ' ') plan.spaceDown = false; });
+window.addEventListener('keyup', (e) => {
+  if (e.key !== ' ' || !plan.spaceDown) return;
+  e.preventDefault();
+  plan.spaceDown = false;
+});
 
 // ----------------------------------------------------------- main loop
 let last = performance.now();
-let saveClock = 0;
+let saveClock = 0, signalClock = 0;
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   if (app.running && app.layout.trains.length) {
-    const events = stepTrains(app.layout, dt);
-    for (const ev of events) {
-      if (ev.type === 'end') toast(t('evEnd', { name: ev.train.name }));
-      else if (ev.type === 'collision') toast(t('evCollision', { name: ev.train.name }));
-      else if (ev.type === 'thrown') {
-        const p = findPiece(app.layout, ev.pid);
-        toast(t('evThrown', { ref: p?.ref || '', name: ev.train.name }));
-        app.emit('switch', p);
-      }
-      if (ev.type !== 'thrown') panels.renderCab();
-    }
-    if (app.layout.trains.some((tr0) => tr0.speed > 0)) {
+    for (const ev of stepTrains(app.layout, dt)) onEvent(ev);
+    if (app.layout.trains.some((x) => x.speed > 0)) {
       plan.invalidate();
       saveClock += dt;
       if (saveClock > 5) { saveClock = 0; app.scheduleSave(); }
     }
+  } else if (now - signalClock > 200) {
+    signalClock = now; // keep the signals right while paused or being edited
+    updateSignals(app.layout);
+    if (app.layout.signals.length) plan.invalidate();
   }
-  panels.tick();
+  if (app.clock) { // one day in eight minutes
+    app.time = (app.time + (dt * 24) / 480) % 24;
+    app.emit('time');
+  }
+  sound.tick(dt);
+  panels.tick(now);
   if (app.view !== '3d') plan.tick();
   view3d?.frame(dt);
   requestAnimationFrame(frame);
+}
+
+function onEvent(ev) {
+  sound.event(ev);
+  const { name } = ev.train;
+  switch (ev.type) {
+    case 'end': toast(t('evEnd', { name })); break;
+    case 'collision': toast(t('evCollision', { name })); break;
+    case 'touch': toast(t('evTouch', { name, other: ev.other.name })); break;
+    case 'station': toast(t('evStation', { name })); break;
+    case 'coupled':
+      if (app.activeTrain === ev.gone.id) app.activeTrain = ev.train.id;
+      toast(t('evCoupled', { name }));
+      app.emit('trains');
+      break;
+    case 'shuttle': panels.cab.refreshConsist(ev.train); break;
+    case 'thrown': {
+      const p = findPiece(app.layout, ev.pid);
+      toast(t('evThrown', { ref: p?.ref || '', name }));
+      app.emit('switch', p);
+      break;
+    }
+    default:
+  }
 }
 requestAnimationFrame(frame);
 
