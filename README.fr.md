@@ -9,7 +9,7 @@ plan 2D et en 3D.
 
 **▶ Version en ligne : <https://gregos-winus.github.io/toytrains/>**
 
-![Vue 3D](docs/img/screenshot-3d.png)
+![Gare de la grande ligne en 3D](docs/img/screenshot-3d.jpg)
 
 ## Fonctionnalités
 
@@ -19,8 +19,11 @@ plan 2D et en 3D.
   * aimantation sur les extrémités libres, enchaînement rapide des éléments, fermeture
     automatique des boucles ;
   * déplacer / tourner / supprimer, sélection de la voie connectée, annuler / rétablir ;
-  * rampes (hauteur à chaque extrémité), piles générées sous les voies surélevées ;
-  * statistiques et **nomenclature** exportable en CSV.
+  * **voie flexible** 6106 qui se courbe pour relier deux extrémités, copier / coller ;
+  * rampes continues, piles générées sous les voies surélevées ;
+  * **contrôle du plan** : pentes, gabarit des ponts, entraxes, bords du plateau, obstacles ;
+  * statistiques et **nomenclature** exportable en CSV, plan et photo 3D en PNG,
+    **partage par lien**.
 * **Relief** : monter, creuser, adoucir et aplanir le terrain, peindre le revêtement,
   lacs et rivières, remblais automatiques sous les voies surélevées.
 * **Tunnels et ponts construits automatiquement** en 3D : tranchées, entrées de tunnel
@@ -36,18 +39,26 @@ plan 2D et en 3D.
   parquet…) générées dans le navigateur — aucune image à télécharger.
 * **Trains** : locomotives, voitures et wagons Fleischmann, composition de trains et
   trains prêts à rouler, régulateur avec inertie, vitesse à l'échelle en km/h, inversion
-  du sens, mode navette, aiguillages talonnés, arrêt aux heurtoirs et avant collision.
+  du sens, mode navette, aiguillages talonnés, arrêt aux heurtoirs.
+* **Exploitation** : signaux de canton automatiques ou manuels, arrêts en gare, attelage et
+  dételage en marche de manœuvre.
+* **Ambiance** : du matin à la nuit avec fenêtres, lampadaires et phares allumés ; sons
+  synthétisés (vapeur, moteurs, joints de rail, sifflets, écho des tunnels).
 * **Vues** : plan 2D (édition) et 3D (three.js) avec caméras orbite, poursuite et cabine ;
   les aiguillages se manœuvrent dans les deux vues.
-* **Neuf réseaux d'exemple** de tailles et de complexités variées, de l'embranchement
-  industriel sur étagère (1,3 m) et de la ligne secondaire en antenne jusqu'à la ligne
-  de montagne à deux niveaux et à la grande gare de 4,8 m (146 pièces, six trains).
+* **Neuf réseaux d'exemple** de tailles et de complexités variées, du casse-tête de
+  manœuvre sur étagère (1,4 m) et de la ligne secondaire en antenne jusqu'à la ligne
+  de montagne à deux niveaux et à la grande gare de 4,8 m (146 pièces, huit trains).
 * **Phares** en pleins feux dans les tunnels (faisceau sur la voûte), éclairage
   intérieur des voitures, feux rouges de queue.
 * Sauvegarde automatique dans le navigateur, import/export `.json`.
 * Interface et documentation en **anglais et en français**.
 
-![Tunnel à double voie avec portail automatique](docs/img/tunnel.png)
+![La même gare la nuit](docs/img/night.jpg)
+
+![Le plan, la vue 3D et la cabine de conduite](docs/img/screenshot-split.jpg)
+
+![Tunnel à double voie avec portail automatique](docs/img/tunnel.jpg)
 
 ## Documentation
 
@@ -71,17 +82,25 @@ bloquent les modules ES chargés depuis `file://`.
 
 ### Tests
 
-La géométrie des voies, les raccordements et la simulation des trains sont couverts par
-des tests unitaires (Node.js ≥ 18, aucune dépendance à installer) :
+La géométrie des voies, les raccordements, la signalisation, les réseaux d'exemple et les
+traductions sont couverts par des tests unitaires (Node.js ≥ 22, aucune dépendance à
+installer) :
 
 ```sh
 npm test
 ```
 
+L'interface est testée dans un vrai navigateur, avec de vrais clics (Playwright) :
+
+```sh
+npm ci && npx playwright install chromium
+npm run test:e2e
+```
+
 ## Publication sur GitHub Pages
 
-Le workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) lance les tests à
-chaque push et publie le site depuis la branche par défaut.
+Le workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) lance les deux
+suites de tests à chaque push et publie le site depuis la branche par défaut.
 
 Réglage à faire une seule fois : dans **Settings → Pages → Build and deployment** du
 dépôt, choisir **Source : GitHub Actions**, puis relancer le workflow (ou pousser un
@@ -98,16 +117,20 @@ js/
   catalog/scenery.js        maquettes
   geom.js                   géométrie 2D (droites, arcs, transformations)
   model.js                  données du réseau, raccordements, relief, sérialisation
-  sim.js                    déplacement des trains sur le graphe de voies
+  sim.js                    trains sur le graphe de voies, signaux, attelages
   editor.js                 opérations d'édition
+  check.js                  contrôle du plan
+  share.js                  réseau contenu dans un lien
   plan2d.js                 vue plan 2D (canvas)
-  view3d.js, models3d.js    vue 3D et modèles procéduraux (three.js)
+  view3d.js                 vue 3D (three.js)
+  models3d.js, track3d.js   modèles procéduraux : véhicules, maquettes, voie
+  sound.js                  sons synthétisés (Web Audio)
   carve.js                  creusement du relief (tranchées, entrées de tunnel)
   textures.js               textures procédurales (canvas)
   layouts/                  réseaux d'exemple et outil de construction
-  panels.js, main.js, app.js, i18n.js   interface utilisateur
+  panels.js, cab.js, main.js, app.js, i18n.js   interface utilisateur
 docs/                 guides (en, fr) et captures d'écran
-tests/                tests unitaires (node:test)
+tests/                tests unitaires (node:test) et tests navigateur (e2e/)
 vendor/               three.js et marked (licence MIT)
 ```
 
@@ -115,8 +138,8 @@ vendor/               three.js et marked (licence MIT)
 
 Les réseaux sont enregistrés en JSON (`"format": "ho-railway-layout"`) : taille du
 plateau, éléments de voie (`ref`, position `x`/`y` en mm, rotation `rot` en radians,
-direction `state`, hauteurs `h` aux extrémités), maquettes, trains et carte des hauteurs
-du relief (base64).
+direction `state`, hauteurs `h` aux extrémités), maquettes, signaux, trains et carte des
+hauteurs du relief (base64).
 
 ## Notes et sources
 

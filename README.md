@@ -8,7 +8,7 @@ and **run Fleischmann trains** on the layout — in a 2D plan and in 3D.
 
 **▶ Live version: <https://gregos-winus.github.io/toytrains/>**
 
-![Plan and 3D view](docs/img/screenshot-split.png)
+![Station of the main line in 3D](docs/img/screenshot-3d.jpg)
 
 ## Features
 
@@ -17,8 +17,11 @@ and **run Fleischmann trains** on the layout — in a 2D plan and in 3D.
   double slips, with their real references and geometry.
   * snapping to open ends, fast chaining of pieces, automatic loop closing;
   * move / rotate / delete, selection of connected track, undo / redo;
-  * gradients (height at each end of every piece), piers generated under raised track;
-  * statistics and **parts list** (bill of materials) exportable as CSV.
+  * **flexible track** 6106 that bends to join two ends, copy / paste;
+  * continuous gradients, piers generated under raised track;
+  * **plan check**: gradients, bridge clearance, track spacing, board edges, obstacles;
+  * statistics and **parts list** (bill of materials) exportable as CSV, plan and 3D picture
+    as PNG, **sharing by link**.
 * **Relief**: raise, lower, smooth and flatten the terrain, paint the ground cover,
   lakes and rivers, automatic embankments under raised track.
 * **Tunnels and bridges built automatically** in 3D: cuttings, open tunnel mouths with
@@ -33,18 +36,26 @@ and **run Fleischmann trains** on the layout — in a 2D plan and in 3D.
   tiles, parquet…) generated in the browser — no image to download.
 * **Trains**: Fleischmann locomotives, coaches and wagons, consist builder and
   ready-made trains, throttle with inertia, scale speed in km/h, reversing, shuttle mode,
-  turnouts forced when trailed, stop at buffers and before collisions.
+  turnouts forced when trailed, stop at buffers.
+* **Operation**: block signals, automatic or set by hand, station stops, coupling and
+  uncoupling at shunting speed.
+* **Ambience**: from morning to night with lit windows, street lamps and head lamps;
+  synthesised sounds (steam, motors, rail joints, whistles, tunnel echo).
 * **Views**: 2D plan (editing) and 3D (three.js) with orbit, follow and cab cameras;
   turnouts can be switched in both views.
-* **Nine example layouts** of various sizes and complexity, from a 1.3 m industrial
-  shelf layout and a point-to-point branch line to a two-level mountain line and a
-  4.8 m main station with 146 pieces and six trains.
+* **Nine example layouts** of various sizes and complexity, from a 1.4 m shunting
+  puzzle on a shelf and a point-to-point branch line to a two-level mountain line and a
+  4.8 m main station with 146 pieces and eight trains.
 * **Head lamps** switch to full beam in tunnels (light cone on the vault), coach
   interior lights come on, red tail lamps.
 * Automatic saving in the browser, `.json` import/export.
 * User interface and documentation in **English and French**.
 
-![Double-track tunnel with automatic portal](docs/img/tunnel.png)
+![The same station at night](docs/img/night.jpg)
+
+![Plan, 3D view and driver's cab](docs/img/screenshot-split.jpg)
+
+![Double-track tunnel with automatic portal](docs/img/tunnel.jpg)
 
 ## Documentation
 
@@ -68,17 +79,24 @@ ES modules loaded from `file://`.
 
 ### Tests
 
-The track geometry, connections and train simulation are covered by unit tests
-(Node.js ≥ 18, no dependency to install):
+The track geometry, connections, signalling, example layouts and translations are covered by
+unit tests (Node.js ≥ 22, no dependency to install):
 
 ```sh
 npm test
 ```
 
+The interface is tested in a real browser, with real clicks (Playwright):
+
+```sh
+npm ci && npx playwright install chromium
+npm run test:e2e
+```
+
 ## Publishing on GitHub Pages
 
-The workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs the tests on
-every push and publishes the site from the default branch.
+The workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs both test
+suites on every push and publishes the site from the default branch.
 
 One-time setup: in the repository **Settings → Pages → Build and deployment**, choose
 **Source: GitHub Actions**. Then re-run the workflow (or push a commit). The site is
@@ -95,16 +113,20 @@ js/
   catalog/scenery.js        scenery models
   geom.js                   2D geometry (lines, arcs, transforms)
   model.js                  layout data, connections, terrain, (de)serialisation
-  sim.js                    train movement on the track graph
+  sim.js                    trains on the track graph, signals, couplings
   editor.js                 editing operations
+  check.js                  plan check
+  share.js                  layout held in a link
   plan2d.js                 2D plan view (canvas)
-  view3d.js, models3d.js    3D view and procedural models (three.js)
+  view3d.js                 3D view (three.js)
+  models3d.js, track3d.js   procedural models: vehicles, scenery, track
+  sound.js                  synthesised sounds (Web Audio)
   carve.js                  terrain carving for cuttings and tunnel mouths
   textures.js               procedural canvas textures
   layouts/                  example layouts and the builder used to draw them
-  panels.js, main.js, app.js, i18n.js   user interface
+  panels.js, cab.js, main.js, app.js, i18n.js   user interface
 docs/                 user guides (en, fr) and screenshots
-tests/                unit tests (node:test)
+tests/                unit tests (node:test) and browser tests (e2e/)
 vendor/               three.js and marked (MIT licence)
 ```
 
@@ -112,7 +134,7 @@ vendor/               three.js and marked (MIT licence)
 
 Layouts are saved as JSON (`"format": "ho-railway-layout"`): baseboard size, track pieces
 (`ref`, position `x`/`y` in mm, rotation `rot` in radians, route `state`, heights `h` at
-each end), scenery, trains and the terrain height map (base64).
+each end), scenery, signals, trains and the terrain height map (base64).
 
 ## Notes and sources
 
